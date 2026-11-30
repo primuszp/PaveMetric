@@ -34,16 +34,18 @@ namespace PaveMetric
             get => layerColor;
             set
             {
+                if (layerColor == value && button_Color?.BackColor == value) return;
                 layerColor = value;
                 if (button_Color != null)
                     button_Color.BackColor = value;
+                LayerColorChanged?.Invoke(this, EventArgs.Empty);
             }
         }
 
         public int ErrorCode
         {
             get => errorCode;
-            set => errorCode = value;
+            set { errorCode = value; button_Color?.Invalidate(); }
         }
 
         public bool IsActive
@@ -64,6 +66,7 @@ namespace PaveMetric
             }
         }
 
+        public event EventHandler LayerColorChanged;
         public event EventHandler OnActionButtonClick;
         public event EventHandler OnDeleteButtonClick;
         public event EventHandler OnVisibleStateChanged;
@@ -76,6 +79,8 @@ namespace PaveMetric
             InitializeComponent();
             Theme.Apply(this);
             button_Color.FlatAppearance.BorderColor = Theme.Border;
+            button_Color.Paint += (s, e) => ErrorOverlay.DrawSwatch(e.Graphics, button_Color.ClientRectangle,
+                errorCode, layerColor, DeviceDpi / 96f);
         }
 
         private void button_Color_Click(object sender, EventArgs e)

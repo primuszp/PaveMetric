@@ -35,10 +35,85 @@ NormalizationHistoryTests.Run();
 DimensionChangeTests.Run();
 BoundaryEditTests.Run();
 ProjectErrorTypeTests.Run();
+RunSectionExportTest();
+RunCoverageTest();
 if (pilisPhotoPath != null && pilisOutputPath != null)
     ExportPilisTopView(pilisPhotoPath, pilisOutputPath);
 
 Console.WriteLine("All geometry checks passed.");
+
+static void RunSectionExportTest()
+{
+    var folder = Directory.CreateTempSubdirectory("PaveMetric-sections-");
+    try
+    {
+        foreach (string name in new[] { "10+00", "2+00", "1+90" })
+            File.WriteAllBytes(Path.Combine(folder.FullName, name + ".JPG"), Array.Empty<byte>());
+        var project = new Project();
+        project.LoadPhotos(folder.FullName);
+        Assert(project.Photos.Select(p => p.Section).SequenceEqual(new[] { 190d, 200d, 1000d }),
+            "Imported sections must follow numeric chainage.");
+        project.SetErrorTypeEnabled(14, true);
+        foreach (var p in project.Photos)
+            p.PerspectiveCorrection = CreateCorrection(100, 400, 1100, 800);
+        project.Photos[1].PerspectiveCorrection.Normalized = false;
+        project.Photos[0].Errors.Add(new SurfaceError { ErrorCode = 14, Left = 0, Right = .2, StartSection = 191, EndSection = 192 });
+        project.Photos.Reverse();
+        var path = Path.Combine(folder.FullName, "project.ppr");
+        using (var writer = File.Create(path))
+            new System.Xml.Serialization.XmlSerializer(typeof(Project)).Serialize(writer, project);
+        project = Project.Open(path);
+        Assert(project.ActualPhoto.Section == 190 && project.Photos[1].PhotoFileName == "2+00",
+            "Opening an old project must restore chainage order and keep errors with their photo.");
+        var export = Path.Combine(folder.FullName, "export.txt");
+        project.ExportErrors(export);
+        var rows = File.ReadAllLines(export).Skip(1).Select(row => row.Split('\t')).ToArray();
+        Assert(Math.Abs(double.Parse(rows[0][2]) - .2) < .001 && rows[1][2] == "" && rows[2][2] == "0",
+            "Small defects, unassessed sections and measured zeros must remain distinct in the export.");
+        project.ExportTechnology(export);
+        var tech = File.ReadAllLines(export)[1].Split('\t');
+        Assert(tech.Length == 6 && tech.Skip(2).Take(3).All(string.IsNullOrEmpty) && double.Parse(tech[5]) > 0,
+            "Unassessed sections must have blank technology decisions and retain their nominal area.");
+    }
+    finally { folder.Delete(true); }
+}
+
+static void RunCoverageTest()
+{
+    var project = new Project();
+    var pc = CreateCorrection(100, 400, 1100, 800);
+    pc.PavementWidth = 4;
+    var photo = new PavementPhoto { Section = 100, PerspectiveCorrection = pc };
+    project.Photos.Add(photo);
+    SurfaceError Patch(int code, double l, double r, double start, double end) =>
+        new() { ErrorCode = code, Left = l, Right = r, StartSection = start, EndSection = end };
+    var first = Patch(10, -2, 0, 100, 106);
+    photo.Errors.Add(first);
+    photo.Errors.Add(Patch(10, -3, -1, 104, 112));
+    var preserved = Patch(15, -1, 1, 105, 106);
+    // One metre beyond the left edge. The saved footprint overrides its bounding box.
+    preserved.ImageOutline = new[] { new Pos(-1, 0), new Pos(-1, 6), new Pos(2, 6), new Pos(2, 0) }
+        .Select(pc.GetScreenPosition).ToList();
+    photo.Errors.Add(preserved);
+    photo.Errors.Add(Patch(14, 2, 4, 101, 106));
+    string file = Path.GetTempFileName();
+    try
+    {
+        project.ExportErrors(file);
+        var row = File.ReadAllLines(file)[1].Split('\t');
+        AssertClose(16, double.Parse(row[2]), "Same-code union clipped to section");
+        AssertClose(0, double.Parse(row[3]), "Outside pothole");
+        AssertClose(12, double.Parse(row[4]), "Clipped photo footprint in independent report column");
+        project.ExportTechnology(file);
+        var decisions = File.ReadAllText(file).Split('\t');
+        AssertClose(0, double.Parse(decisions[2]), "Overlapping types cover only 40 percent");
+        AssertClose(0, double.Parse(decisions[4]), "Outside pothole must not trigger repair");
+        photo.Errors.Add(Patch(15, 0, 1, 100, 102));
+        project.ExportTechnology(file);
+        AssertClose(.5, double.Parse(File.ReadAllText(file).Split('\t')[2]), "Exactly 45 percent triggers treatment");
+    }
+    finally { File.Delete(file); }
+}
 
 static void RunWidthCalibrationTests()
 {
@@ -153,6 +228,21 @@ static void RunInvalidNormalizationTest()
     PerspectiveCorrection correction = new PerspectiveCorrection();
     correction.Normalize([new Line(), new Line(), new Line(), new Line()], 10.0, 6.0);
     Assert(!correction.Normalized, "Degenerate normalization input must be rejected.");
+    var left = new List<Pos> { new(1, 10), new(4, 1) };
+    var right = new List<Pos> { new(8, 10), new(3, 1) };
+    Line Join(Pos a, Pos b) => new() { P0 = a, P1 = b };
+    Line[] Lines() => [Join(left[1], right[1]), Join(left[0], right[0]), Join(left[0], left[1]), Join(right[0], right[1])];
+    correction.Normalize(Lines(), 10, 4);
+    Assert(!correction.Normalized, "Crossing straight edges must fail.");
+    correction.NormalizeCurved(left, right, 10, 4);
+    Assert(!correction.Normalized, "Two-point curve edges must reject the same crossing.");
+    right[1].X = 6;
+    correction.NormalizeCurved(right, left, 10, 4);
+    Assert(correction.Normalized, "Consistent reversed winding must be accepted.");
+    correction.Normalize(Lines(), double.PositiveInfinity, 4);
+    Assert(!correction.Normalized, "Infinite section length must fail.");
+    correction.NormalizeCurved(left, right, 10, double.NaN);
+    Assert(!correction.Normalized, "NaN pavement width must fail.");
 }
 
 static void RunTopViewTest()

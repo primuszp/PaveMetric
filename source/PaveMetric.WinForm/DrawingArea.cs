@@ -1,5 +1,6 @@
-﻿using System;
+using System;
 using System.Drawing;
+using System.Linq;
 using System.Windows.Forms;
 using System.Drawing.Drawing2D;
 using System.Collections.Generic;
@@ -88,13 +89,36 @@ namespace PaveMetric
         int command = 0;
         int subCommand = 0;
 
+        internal BoundaryProbe Probe { get; private set; }
+        public event EventHandler InspectionChanged;
+
+        internal void StartProbe(RoadBoundary side)
+        {
+            if (TopViewEnabled || Photo == null || PavementPhoto?.PerspectiveCorrection.Normalized != true) return;
+            CancelActiveEdit();
+            Command = 12;
+            Cursor = Cursors.Cross;
+            Probe = new BoundaryProbe(PavementPhoto.PerspectiveCorrection, side);
+            InspectionChanged?.Invoke(this, EventArgs.Empty);
+            Invalidate();
+        }
+
         public int Command
         {
             get { return command; }
             set
             {
+                bool wasProbing = Probe != null;
+                Probe = null;
                 command = value;
+                if (wasProbing)
+                {
+                    Cursor = Cursors.Default;
+                    InspectionChanged?.Invoke(this, EventArgs.Empty);
+                }
                 subCommand = 0;
+                measure_ruler = null;
+                Invalidate();
                 if (command != 0)
                     ClearErrorSelection();
             }
@@ -528,6 +552,7 @@ namespace PaveMetric
 
         void DrawingArea_MouseWheel(object sender, MouseEventArgs e)
         {
+            double anchorX = x0 + e.X / zoom, anchorY = y0 + e.Y / zoom;
             if (e.Delta > 0)
             {
                 zoom *= 1.333;
@@ -540,8 +565,8 @@ namespace PaveMetric
             if (zoom > 16.0) zoom = 16.0;
             if (zoom < 0.05) zoom = 0.05;
 
-            x0 = x_Mouse - e.X / zoom;
-            y0 = y_Mouse - e.Y / zoom;
+            x0 = anchorX - e.X / zoom;
+            y0 = anchorY - e.Y / zoom;
 
             BeginFastPaint();
             RenderNeeded = true;
@@ -569,6 +594,17 @@ namespace PaveMetric
                 case MouseButtons.Left:
                     x_Mouse = x0 + e.X / zoom;
                     y_Mouse = y0 + e.Y / zoom;
+
+                    if (Probe != null)
+                    {
+                        if (photo != null && x_Mouse >= 0 && y_Mouse >= 0 && x_Mouse < photo.Width && y_Mouse < photo.Height)
+                        {
+                            Probe.Measure(new Pos(x_Mouse, y_Mouse));
+                            InspectionChanged?.Invoke(this, EventArgs.Empty);
+                            Invalidate();
+                        }
+                        return;
+                    }
 
                     if (command == 0 && PavementPhoto != null)
                     {
@@ -715,11 +751,14 @@ namespace PaveMetric
                             {
                                 command = 0;
                                 subCommand = 0;
+                                measure_ruler.P1 = new Pos(x_Mouse, y_Mouse);
                                 CalcMeasureLength();
                             }
                             RenderNeeded = true;
                             break;
                         case 10:
+                            if (PavementPhoto?.PerspectiveCorrection.Normalized != true || ActualError == null)
+                                break;
                             subCommand = 1;
                             AreaPos0.X = x_Mouse;
                             AreaPos0.Y = y_Mouse;
@@ -784,12 +823,14 @@ namespace PaveMetric
         public void SelectError(SurfaceError error)
         {
             SelectedError = error;
+            InspectionChanged?.Invoke(this, EventArgs.Empty);
             Invalidate();
         }
 
         public void ClearErrorSelection()
         {
             SelectedError = null;
+            InspectionChanged?.Invoke(this, EventArgs.Empty);
             activeErrorHandle = -1;
             errorBeforeEdit = null;
             Invalidate();
@@ -833,46 +874,22 @@ namespace PaveMetric
 
         private void RenderErrors()
         {
-            if (PavementPhoto != null)
+            if (PavementPhoto == null) return;
+            foreach (SurfaceError error in PavementPhoto.Errors)
             {
-                foreach (SurfaceError myError in PavementPhoto.Errors)
-                {
-                    Pos[] screenPositions = GetErrorViewPolygon(myError);
-
-                    Point[] points = new Point[screenPositions.Length];
-                    for (int i = 0; i < screenPositions.Length; i++)
-                    {
-                        points[i].X = (int)((screenPositions[i].X - x0) * zoom);
-                        points[i].Y = (int)((screenPositions[i].Y - y0) * zoom);
-                    }
-
-                    Color areaColor = Color.FromArgb(100, 128, 128, 128);
-                    Color borderColor = Color.Gray;
-                    bool on = false;
-                    foreach (ErrorLayerControl myLayer in ErrorLayers)
-                    {
-                        if (myLayer.ErrorCode == myError.ErrorCode)
-                        {
-                            areaColor = Color.FromArgb(128, myLayer.LayerColor.R, myLayer.LayerColor.G, myLayer.LayerColor.B);
-                            borderColor = myLayer.LayerColor;
-                            on = myLayer.IsVisible;
-                            break;
-                        }
-                    }
-
-                    if (on)
-                    {
-                        using SolidBrush brush = new SolidBrush(areaColor);
-                        controlDC.FillPolygon(brush, points);
-
-                        using Pen borderPen = new Pen(borderColor, 2.0f);
-                        controlDC.DrawPolygon(borderPen, points);
-
-                        if (ReferenceEquals(myError, SelectedError))
-                            DrawErrorSelection(points, GetErrorScreenPoints(myError));
-                    }
-                }
+                var layer = ErrorLayers.FirstOrDefault(l => l.ErrorCode == error.ErrorCode);
+                if (layer?.IsVisible != true) continue;
+                Point[] points = ToControlPolygon(GetErrorViewPolygon(error));
+                ErrorOverlay.Draw(controlDC, points, error.ErrorCode, layer.LayerColor, DeviceDpi / 96f);
             }
+            if (SelectedError != null && ErrorLayers.Any(l => l.ErrorCode == SelectedError.ErrorCode && l.IsVisible)
+                && PavementPhoto.Errors.Contains(SelectedError))
+                DrawErrorSelection(ToControlPolygon(GetErrorViewPolygon(SelectedError)), GetErrorScreenPoints(SelectedError));
+        }
+
+        private Point[] ToControlPolygon(Pos[] positions)
+        {
+            return Array.ConvertAll(positions, p => new Point((int)((p.X - x0) * zoom), (int)((p.Y - y0) * zoom)));
         }
 
         public void Render()
@@ -887,6 +904,26 @@ namespace PaveMetric
             if (photo != null)
             {
                 DrawImage(photo, 0, 0);
+            }
+
+            if (Probe != null)
+            {
+                // The next photograph landmark should be picked without tracing the grid.
+                if (Probe.Sample != null)
+                {
+                    PointF a = ToControlPoint(Probe.Sample), b = ToControlPoint(Probe.Closest);
+                    float r = 5 * DeviceDpi / 96f;
+                    using var dark = new Pen(Color.Black, 4 * DeviceDpi / 96f);
+                    using var light = new Pen(Color.White, 2 * DeviceDpi / 96f);
+                    foreach (Pen pen in new[] { dark, light })
+                    {
+                        controlDC.DrawLine(pen, a, b);
+                        controlDC.DrawLine(pen, a.X - r, a.Y, a.X + r, a.Y);
+                        controlDC.DrawLine(pen, a.X, a.Y - r, a.X, a.Y + r);
+                        controlDC.DrawEllipse(pen, b.X - r, b.Y - r, 2 * r, 2 * r);
+                    }
+                }
+                return;
             }
 
             for (int i = 0; i < Lines.Count; i++)
@@ -921,84 +958,61 @@ namespace PaveMetric
                 DrawCurveRubberLines();
             }
 
+            RenderErrors();
             if (command == 10 && subCommand == 1)
-            {
                 DrawSelectedArea();
-            }
 
-            if (PavementPhoto != null)
+        }
+
+        // Both the preview and mouse-up use snapped road coordinates. Image Y
+        // alone does not determine station on a tilted or curved cross-section.
+        internal bool TryGetNewErrorBounds(out SurfaceError bounds)
+        {
+            bounds = null;
+            var pc = PavementPhoto?.PerspectiveCorrection;
+            if (pc?.Normalized != true || ActualError == null || !pc.HasUsableCoordinates) return false;
+            Pos a = ViewToRealPosition(AreaPos0), b = ViewToRealPosition(AreaPos1);
+            if (!double.IsFinite(a.X + a.Y + b.X + b.Y)) return false;
+            double halfWidth = pc.PavementWidth / 2, section = PavementPhoto.Section;
+            double X(double x) => Math.Clamp(SnapX(x - halfWidth), -halfWidth, halfWidth);
+            double Y(double y) => Math.Clamp(SnapY(section + y), section, section + pc.Length);
+            bounds = new SurfaceError
             {
-                RenderErrors();
-            }
-
+                ErrorCode = ActualError.ErrorCode,
+                Left = X(Math.Min(a.X, b.X)), Right = X(Math.Max(a.X, b.X)),
+                StartSection = Y(Math.Min(a.Y, b.Y)), EndSection = Y(Math.Max(a.Y, b.Y))
+            };
+            return bounds.Right - bounds.Left >= .001 && bounds.EndSection - bounds.StartSection >= .001;
         }
 
         public void DrawSelectedArea()
         {
-            if (PavementPhoto == null) return;
-            if (!PavementPhoto.PerspectiveCorrection.Normalized) return;
-
-            using SolidBrush brush = new SolidBrush(AreaColor);
-            Point[] points = new Point[4];
-
-            Pos nearPos;
-            Pos farPos;
-
-            if (AreaPos0.Y > AreaPos1.Y)
-            {
-                nearPos = AreaPos0;
-                farPos = AreaPos1;
-            }
-            else
-            {
-                nearPos = AreaPos1;
-                farPos = AreaPos0;
-            }
-
-            Pos nearPosReal = ViewToRealPosition(nearPos);
-            Pos farPosReal = ViewToRealPosition(farPos);
-
-            double xMinReal = Math.Min(nearPosReal.X, farPosReal.X);
-            double xMaxReal = Math.Max(nearPosReal.X, farPosReal.X);
-
-            Pos[] corners = topViewEnabled
-                ? new Pos[]
-                {
-                    RealToViewPosition(new Pos(xMinReal, nearPosReal.Y)),
-                    RealToViewPosition(new Pos(xMaxReal, nearPosReal.Y)),
-                    RealToViewPosition(new Pos(xMaxReal, farPosReal.Y)),
-                    RealToViewPosition(new Pos(xMinReal, farPosReal.Y))
-                }
-                : PavementPhoto.PerspectiveCorrection.GetScreenAreaPolygon(xMinReal, xMaxReal, nearPosReal.Y, farPosReal.Y);
-
-            points = new Point[corners.Length];
-            for (int i = 0; i < corners.Length; i++)
-            {
-                points[i].X = (int)((corners[i].X - x0) * zoom);
-                points[i].Y = (int)((corners[i].Y - y0) * zoom);
-            }
-
-            controlDC.FillPolygon(brush, points);
+            if (!TryGetNewErrorBounds(out SurfaceError bounds)) return;
+            Pos[] corners = GetErrorViewPolygon(bounds);
+            var layer = ErrorLayers.FirstOrDefault(l => l.ErrorCode == ActualError.ErrorCode);
+            ErrorOverlay.Draw(controlDC, ToControlPolygon(corners), ActualError.ErrorCode,
+                layer?.LayerColor ?? AreaColor, DeviceDpi / 96f);
         }
 
         private void SelectErrorAt(double screenX, double screenY)
         {
-            SelectedError = null;
             if (PavementPhoto == null || !PavementPhoto.PerspectiveCorrection.Normalized)
+            {
+                SelectError(null);
                 return;
+            }
 
             for (int i = PavementPhoto.Errors.Count - 1; i >= 0; i--)
             {
                 SurfaceError error = PavementPhoto.Errors[i];
-                if (IsErrorVisible(error) && error.Contains(PavementPhoto.PerspectiveCorrection,
-                    PavementPhoto.Section, ViewPointToImage(new Pos(screenX, screenY))))
+                if (IsErrorVisible(error) && ContainsViewPoint(error, new Pos(screenX, screenY)))
                 {
-                    SelectedError = error;
-                    break;
+                    SelectError(error);
+                    return;
                 }
             }
 
-            Invalidate();
+            SelectError(null);
         }
 
         private bool IsErrorVisible(SurfaceError error)
@@ -1018,6 +1032,12 @@ namespace PaveMetric
             Pos real = ViewToRealPosition(new Pos(screenX, screenY));
             double x = SnapX(real.X - pavementWidth2);
             double y = SnapY(real.Y + PavementPhoto.Section);
+            if (!double.IsFinite(x) || !double.IsFinite(y)) return;
+            // An old footprint may already extend beyond the section. Its handle can
+            // move back onto the road without jumping on the first mouse movement.
+            x = Math.Clamp(x, Math.Min(-pavementWidth2, errorBeforeEdit.Left), Math.Max(pavementWidth2, errorBeforeEdit.Right));
+            y = Math.Clamp(y, Math.Min(PavementPhoto.Section, errorBeforeEdit.StartSection),
+                Math.Max(PavementPhoto.Section + PavementPhoto.PerspectiveCorrection.Length, errorBeforeEdit.EndSection));
             const double minimumSize = 0.001;
 
             if (handle == 0 || handle == 3)
@@ -1046,6 +1066,11 @@ namespace PaveMetric
 
             double newLeft = SnapX(errorBeforeEdit.Left + dx);
             double newStart = SnapY(errorBeforeEdit.StartSection + dy);
+            if (!double.IsFinite(newLeft) || !double.IsFinite(newStart)) return;
+            newLeft = Math.Clamp(newLeft, Math.Min(-pw2, errorBeforeEdit.Left),
+                Math.Max(pw2 - w, errorBeforeEdit.Left));
+            newStart = Math.Clamp(newStart, Math.Min(PavementPhoto.Section, errorBeforeEdit.StartSection),
+                Math.Max(PavementPhoto.Section + PavementPhoto.PerspectiveCorrection.Length - h, errorBeforeEdit.StartSection));
             SelectedError.Left = newLeft;
             SelectedError.Right = newLeft + w;
             SelectedError.StartSection = newStart;
@@ -1060,15 +1085,15 @@ namespace PaveMetric
                 || !IsErrorVisible(SelectedError))
                 return false;
 
-            return SelectedError.Contains(PavementPhoto.PerspectiveCorrection, PavementPhoto.Section,
-                ViewPointToImage(new Pos(screenX, screenY)));
+            return ContainsViewPoint(SelectedError, new Pos(screenX, screenY));
         }
 
-        private Pos ViewPointToImage(Pos point) => topViewEnabled
-            ? PavementPhoto.PerspectiveCorrection.GetScreenPosition(ViewToRealPosition(point)) : point;
+        private bool ContainsViewPoint(SurfaceError error, Pos point) =>
+            SurfaceError.ContainsPoint(GetErrorViewPolygon(error), point);
 
         private Pos[] GetErrorViewPolygon(SurfaceError error)
         {
+            if (topViewEnabled && !error.HasImageOutline) return GetErrorViewCorners(error);
             Pos[] polygon = error.GetImageOutline(PavementPhoto.PerspectiveCorrection, PavementPhoto.Section);
             if (topViewEnabled)
                 for (int i = 0; i < polygon.Length; i++)
@@ -1093,7 +1118,9 @@ namespace PaveMetric
             return -1;
         }
 
-        private Point[] GetErrorScreenPoints(SurfaceError error)
+        private Point[] GetErrorScreenPoints(SurfaceError error) => ToControlPolygon(GetErrorViewCorners(error));
+
+        private Pos[] GetErrorViewCorners(SurfaceError error)
         {
             double pavementWidth2 = PavementPhoto.PerspectiveCorrection.PavementWidth / 2.0;
             double startSection = PavementPhoto.Section;
@@ -1105,16 +1132,7 @@ namespace PaveMetric
                 new Pos(error.Left + pavementWidth2, error.EndSection - startSection)
             };
 
-            Point[] points = new Point[4];
-            for (int i = 0; i < points.Length; i++)
-            {
-                Pos screen = RealToViewPosition(realCorners[i]);
-                points[i] = new Point(
-                    (int)((screen.X - x0) * zoom),
-                    (int)((screen.Y - y0) * zoom));
-            }
-
-            return points;
+            return Array.ConvertAll(realCorners, RealToViewPosition);
         }
 
         private void DrawErrorSelection(Point[] outlinePoints, Point[] cornerHandles)
@@ -1271,6 +1289,7 @@ namespace PaveMetric
 
         private int HitTestBoundaryTiltHandle(Point mousePoint)
         {
+            if (topViewEnabled) return -1;
             for (int i = 0; i < 2 && i < Lines.Count; i++)
             {
                 Line displayLine = GetDisplayLine(i);
@@ -1298,123 +1317,55 @@ namespace PaveMetric
             if (boundaryPivot == null || Lines.Count < 4)
                 return;
 
-            bool hasCurves = LeftEdgeCurvePoints.Count >= 2 && RightEdgeCurvePoints.Count >= 2;
-            Pos left, right;
-
-            if (hasCurves)
-            {
-                int leftIdx = boundaryIndex == 0 ? LeftEdgeCurvePoints.Count - 1 : 0;
-                int rightIdx = boundaryIndex == 0 ? RightEdgeCurvePoints.Count - 1 : 0;
-                double leftX = LeftEdgeCurvePoints[leftIdx].X;
-                double rightX = RightEdgeCurvePoints[rightIdx].X;
-                double cos = Math.Cos(boundaryAngle);
-                if (Math.Abs(cos) < 1e-9)
-                    return;
-                double slope = Math.Sin(boundaryAngle) / cos;
-                left = new Pos(leftX, boundaryPivot.Y + slope * (leftX - boundaryPivot.X));
-                right = new Pos(rightX, boundaryPivot.Y + slope * (rightX - boundaryPivot.X));
-            }
-            else
-            {
-                double dx = Math.Cos(boundaryAngle);
-                double dy = Math.Sin(boundaryAngle);
-                Line rotatingLine = new Line
-                {
-                    P0 = new Pos(boundaryPivot.X - dx * 100000.0, boundaryPivot.Y - dy * 100000.0),
-                    P1 = new Pos(boundaryPivot.X + dx * 100000.0, boundaryPivot.Y + dy * 100000.0)
-                };
-                if (!TryGetInfiniteLineIntersection(rotatingLine, Lines[2], out left)
-                    || !TryGetInfiniteLineIntersection(rotatingLine, Lines[3], out right))
-                    return;
-            }
-
-            Line boundary = Lines[boundaryIndex];
-            boundary.P0 = left;
-            boundary.P1 = right;
-            if (boundaryIndex == 0)
-            {
-                Lines[2].P1 = new Pos(left.X, left.Y);
-                Lines[3].P1 = new Pos(right.X, right.Y);
-                if (hasCurves)
-                {
-                    LeftEdgeCurvePoints[LeftEdgeCurvePoints.Count - 1].Y = left.Y;
-                    RightEdgeCurvePoints[RightEdgeCurvePoints.Count - 1].Y = right.Y;
-                }
-            }
-            else
-            {
-                Lines[2].P0 = new Pos(left.X, left.Y);
-                Lines[3].P0 = new Pos(right.X, right.Y);
-                if (hasCurves)
-                {
-                    LeftEdgeCurvePoints[0].Y = left.Y;
-                    RightEdgeCurvePoints[0].Y = right.Y;
-                }
-            }
+            SetBoundaryAngle(boundaryIndex, boundaryPivot, boundaryAngle);
         }
 
         private void ResetBoundaryToHorizontal(int boundaryIndex)
         {
-            Pos pivot = GetBoundaryPivot(boundaryIndex);
-            double y = pivot.Y;
-            bool hasCurves = LeftEdgeCurvePoints.Count >= 2 && RightEdgeCurvePoints.Count >= 2;
-
-            Pos left, right;
-            if (hasCurves)
-            {
-                int leftIdx = boundaryIndex == 0 ? LeftEdgeCurvePoints.Count - 1 : 0;
-                int rightIdx = boundaryIndex == 0 ? RightEdgeCurvePoints.Count - 1 : 0;
-                left = new Pos(LeftEdgeCurvePoints[leftIdx].X, y);
-                right = new Pos(RightEdgeCurvePoints[rightIdx].X, y);
-                LeftEdgeCurvePoints[leftIdx].Y = y;
-                RightEdgeCurvePoints[rightIdx].Y = y;
-            }
-            else
-            {
-                left = new Pos(GetEdgeXAtY(Lines[2], y), y);
-                right = new Pos(GetEdgeXAtY(Lines[3], y), y);
-            }
-
-            Lines[boundaryIndex].P0 = left;
-            Lines[boundaryIndex].P1 = right;
-            if (boundaryIndex == 0)
-            {
-                Lines[2].P1 = new Pos(left.X, left.Y);
-                Lines[3].P1 = new Pos(right.X, right.Y);
-            }
-            else
-            {
-                Lines[2].P0 = new Pos(left.X, left.Y);
-                Lines[3].P0 = new Pos(right.X, right.Y);
-            }
+            SetBoundaryAngle(boundaryIndex, GetBoundaryPivot(boundaryIndex), 0);
         }
 
-        private static double GetEdgeXAtY(Line edge, double y)
+        private void SetBoundaryAngle(int index, Pos pivot, double angle)
         {
-            double dy = edge.P1.Y - edge.P0.Y;
-            if (Math.Abs(dy) < 1e-9)
-                return edge.P0.X;
-            return edge.P0.X + (edge.P1.X - edge.P0.X) * (y - edge.P0.Y) / dy;
-        }
-
-        private static bool TryGetInfiniteLineIntersection(Line first, Line second, out Pos intersection)
-        {
-            double ax = first.P1.X - first.P0.X;
-            double ay = first.P1.Y - first.P0.Y;
-            double bx = second.P1.X - second.P0.X;
-            double by = second.P1.Y - second.P0.Y;
-            double determinant = ax * by - ay * bx;
-            if (Math.Abs(determinant) < 1e-9)
+            var boundary = new Line
             {
-                intersection = null;
-                return false;
+                P0 = pivot,
+                P1 = new Pos(pivot.X + Math.Cos(angle), pivot.Y + Math.Sin(angle))
+            };
+            bool far = index == 0;
+
+            // Intersect the painted cross-section with each end segment. Moving only Y
+            // would pull a sloping pavement edge sideways when the boundary is tilted.
+            bool Intersect(List<Pos> points, Line edge, out Pos corner)
+            {
+                if (points.Count < 2)
+                    return PerspectiveCorrection.TryGetLineIntersection(boundary, edge, out corner);
+                Pos end = far ? points[^1] : points[0];
+                Pos adjacent = far ? points[^2] : points[1];
+                var segment = new Line { P0 = adjacent, P1 = end };
+                return PerspectiveCorrection.TryGetLineIntersection(boundary, segment, out corner)
+                    && (corner.X - adjacent.X) * (end.X - adjacent.X)
+                     + (corner.Y - adjacent.Y) * (end.Y - adjacent.Y) > 0;
             }
 
-            double x = second.P0.X - first.P0.X;
-            double y = second.P0.Y - first.P0.Y;
-            double amount = (x * by - y * bx) / determinant;
-            intersection = new Pos(first.P0.X + ax * amount, first.P0.Y + ay * amount);
-            return true;
+            if (!Intersect(LeftEdgeCurvePoints, Lines[2], out Pos left)
+                || !Intersect(RightEdgeCurvePoints, Lines[3], out Pos right)
+                || left.X >= right.X)
+                return;
+
+            void SetCorner(List<Pos> points, Line edge, Pos corner)
+            {
+                var end = new Pos(corner.X, corner.Y);
+                if (far) edge.P1 = end;
+                else edge.P0 = end;
+                if (points.Count >= 2)
+                    points[far ? points.Count - 1 : 0] = new Pos(corner.X, corner.Y);
+            }
+
+            Lines[index].P0 = left;
+            Lines[index].P1 = right;
+            SetCorner(LeftEdgeCurvePoints, Lines[2], left);
+            SetCorner(RightEdgeCurvePoints, Lines[3], right);
         }
 
         private void DrawBoundaryTiltHandle(int lineIndex)
@@ -1456,7 +1407,7 @@ namespace PaveMetric
         private int HitTestCurveHandle(List<Pos> points, Point mousePoint, out bool midpoint)
         {
             midpoint = false;
-            if (points.Count < 2)
+            if (topViewEnabled || points.Count < 2)
                 return -1;
 
             int radius = CurveHitRadius;

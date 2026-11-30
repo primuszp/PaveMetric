@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Collections.Generic;
 using System.Drawing;
 using System.Drawing.Drawing2D;
@@ -75,8 +75,7 @@ namespace PaveMetric
 
         public void MoveToFirstPhoto()
         {
-            if (_photos.Count == 0) _actualPhotoIndex = -1;
-            _actualPhotoIndex = 0;
+            _actualPhotoIndex = _photos.Count == 0 ? -1 : 0;
         }
 
         public void MoveToLastPhoto()
@@ -137,6 +136,7 @@ namespace PaveMetric
             if (!Directory.Exists(path)) return;
 
             ProjectPath = path;
+            ProjectFileName = null;
             var files = Directory.GetFiles(path, "*.jpg");
             foreach (var fileName in files)
             {
@@ -144,6 +144,23 @@ namespace PaveMetric
                 AddPhoto(file);
             }
 
+            StartInSectionOrder();
+        }
+
+        public static Project Open(string fileName)
+        {
+            using var reader = File.OpenRead(fileName);
+            var project = (Project)new XmlSerializer(typeof(Project)).Deserialize(reader);
+            project.ProjectFileName = fileName;
+            project.ProjectPath = Path.GetDirectoryName(Path.GetFullPath(fileName));
+            project.StartInSectionOrder();
+            return project;
+        }
+
+        private void StartInSectionOrder()
+        {
+            // Older projects may list 10+00 between 1+90 and 2+00.
+            _photos = _photos.OrderBy(photo => photo.Section).ToList();
             MoveToFirstPhoto();
         }
 
@@ -342,7 +359,7 @@ namespace PaveMetric
             _photos.Where(p => !HasDimensions(p)).ToList();
 
         static bool HasDimensions(PavementPhoto photo) =>
-            photo.PerspectiveCorrection.PavementWidth > 0 && photo.PerspectiveCorrection.Length > 0;
+            PerspectiveCorrection.ValidDimensions(photo.PerspectiveCorrection.Length, photo.PerspectiveCorrection.PavementWidth);
 
         /// <summary>
         /// Pavement area of the photo, with the width averaged with the previous photo's when
@@ -360,13 +377,29 @@ namespace PaveMetric
             return width * photo.PerspectiveCorrection.Length;
         }
 
-        public void ExportErrors(string fileName)
+        private static void WriteReport(string fileName, Action<StreamWriter> write)
+        {
+            string target = Path.GetFullPath(fileName);
+            string temporary = Path.Combine(Path.GetDirectoryName(target), Path.GetRandomFileName());
+            var stream = new FileStream(temporary, FileMode.CreateNew, FileAccess.Write, FileShare.None);
+            try
+            {
+                using (stream)
+                using (var writer = new StreamWriter(stream, Encoding.Default))
+                    write(writer);
+                File.Move(temporary, target, true);
+            }
+            finally { File.Delete(temporary); }
+        }
+
+        public void ExportErrors(string fileName) => WriteReport(fileName, WriteErrors);
+
+        private void WriteErrors(StreamWriter writer)
         {
             var index = 0;
-            using var writer = new StreamWriter(fileName, false, Encoding.Default);
 
             // one column per type selected for this project, plus any code that occurs in the data
-            var codes = ErrorLayers.Select(l => l.ErrorCode).Where(IsErrorTypeEnabled)
+            var codes = ErrorTypeCodes
                 .Concat(_photos.SelectMany(p => p.Errors).Select(e => e.ErrorCode))
                 .Distinct().OrderBy(c => c).ToList();
 
@@ -380,102 +413,51 @@ namespace PaveMetric
 
             foreach (var myPhoto in _photos)
             {
-                var pavementArea = myPhoto.PerspectiveCorrection.GetRoadArea(0,
-                    myPhoto.PerspectiveCorrection.PavementWidth, 0, myPhoto.PerspectiveCorrection.Length);
-                var correctedPavementArea = CorrectedPavementArea(index);
-
-                var errorAreaList = new Dictionary<int, double>();
-
-                // without dimensions the error ratio is undefined: leave the row at zero
-                foreach (var myError in HasDimensions(myPhoto) ? myPhoto.Errors : new List<SurfaceError>())
-                {
-                    var errorCode = myError.ErrorCode;
-                    var errorArea = myError.GetArea(myPhoto.PerspectiveCorrection, myPhoto.Section);
-                    double errorAreaPercent = errorArea / pavementArea;
-                    double correctedErrorArea = correctedPavementArea * errorAreaPercent;
-
-                    errorAreaList[errorCode] = errorAreaList.GetValueOrDefault(errorCode) + correctedErrorArea;
-                }
-
                 writer.Write(myPhoto.Section.ToString("0.00") + '\t' + (myPhoto.Section + myPhoto.PerspectiveCorrection.Length).ToString("0.00"));
-
+                if (!myPhoto.PerspectiveCorrection.Normalized && myPhoto.Errors.Count == 0)
+                {
+                    writer.WriteLine(new string('\t', codes.Count));
+                    index++;
+                    continue;
+                }
+                var coverage = new SectionCoverage(myPhoto);
+                double pavementArea = CorrectedPavementArea(index);
                 foreach (var code in codes)
-                    writer.Write('\t' + errorAreaList.GetValueOrDefault(code).ToString("0"));
+                    writer.Write('\t' + (pavementArea * coverage.Fraction(code)).ToString("0.###"));
                 writer.WriteLine();
                 index++;
             }
-            writer.Close();
         }
 
-        public void ExportTechnology(string fileName)
+        public void ExportTechnology(string fileName) => WriteReport(fileName, WriteTechnology);
+
+        private void WriteTechnology(StreamWriter writer)
         {
-            using var writer = new StreamWriter(fileName, false, Encoding.Default);
 
             for (int i = 0; i < _photos.Count; i++)
             {
-                var pavementArea = _photos[i].PerspectiveCorrection.GetRoadArea(0,
-                    _photos[i].PerspectiveCorrection.PavementWidth, 0, _photos[i].PerspectiveCorrection.Length);
-                var correctedPavementArea = CorrectedPavementArea(i);
-
-                var errorAreaPercentList = new Dictionary<int, double>();
-
-                // without dimensions the error ratio is undefined: no technology is proposed
-                foreach (var error in HasDimensions(_photos[i]) ? _photos[i].Errors : new List<SurfaceError>())
-                {
-                    var errorCode = error.ErrorCode;
-                    var errorArea = error.GetArea(_photos[i].PerspectiveCorrection, _photos[i].Section);
-
-                    double errorAreaPercent = errorArea / pavementArea;
-                    double correctedErrorArea = correctedPavementArea * errorAreaPercent;
-
-                    errorAreaPercentList[errorCode] = errorAreaPercentList.GetValueOrDefault(errorCode) + errorAreaPercent;
-                }
-
                 writer.Write(_photos[i].Section.ToString("0.00") + '\t' + (_photos[i].Section +
                     _photos[i].PerspectiveCorrection.Length).ToString("0.00") + '\t');
-
-                // Technology decision
-
-                var errorAC = errorAreaPercentList.GetValueOrDefault((int)ErrorCodes.AlligatorCrack);
-                var errorFP = errorAreaPercentList.GetValueOrDefault((int)ErrorCodes.FilledPothole);
-                var errorMC = errorAreaPercentList.GetValueOrDefault((int)ErrorCodes.MapCrack);
-                var errorPH = errorAreaPercentList.GetValueOrDefault((int)ErrorCodes.Pothole);
+                if (!_photos[i].PerspectiveCorrection.Normalized && _photos[i].Errors.Count == 0)
+                {
+                    writer.WriteLine("\t\t\t" + CorrectedPavementArea(i).ToString("0.00"));
+                    continue;
+                }
+                var coverage = new SectionCoverage(_photos[i]);
+                int alligator = (int)ErrorCodes.AlligatorCrack;
+                int patch = (int)ErrorCodes.FilledPothole;
+                int map = (int)ErrorCodes.MapCrack;
+                int pothole = (int)ErrorCodes.Pothole;
 
                 var technoDecisionList = new double[4];
-
-                if (errorAC == 0.0)
-                {
-                    if (errorMC + errorFP + errorPH >= 0.45)
-                    {
-                        // Felületi bevonás
-                        technoDecisionList[0] = 0.5;
-                    }
-                    else
-                    {
-                        technoDecisionList[0] = 0;
-                    }
-                }
-                else
-                {
-                    if (errorAC + errorFP + errorMC + errorPH >= 0.50)
-                    {
-                        // Aszfaltszőnyeg
-                        technoDecisionList[1] = 1;
-                    }
-                    else
-                    {
-                        technoDecisionList[1] = 0;
-                    }
-                }
-
-                if(errorPH > 0)
-                {
-                    // Kátyúzás
-                    technoDecisionList[2] = 1.5;
-                }
+                bool hasDeformation = coverage.Fraction(alligator) > 0;
+                double covered = coverage.CombinedFraction(alligator, patch, map, pothole);
+                if (!hasDeformation && covered >= 0.45) technoDecisionList[0] = 0.5;
+                if (hasDeformation && covered >= 0.50) technoDecisionList[1] = 1;
+                if (coverage.Fraction(pothole) > 0) technoDecisionList[2] = 1.5;
 
                 // Terület
-                technoDecisionList[3] = correctedPavementArea;
+                technoDecisionList[3] = CorrectedPavementArea(i);
 
                 for (var j = 0; j < technoDecisionList.Length; j++)
                 {
@@ -484,7 +466,6 @@ namespace PaveMetric
                     else writer.WriteLine();
                 }
             }
-            writer.Close();
         }
 
         private void DrawLine(Line line, Graphics graphics)
@@ -518,51 +499,25 @@ namespace PaveMetric
         {
             foreach (var photo in Photos)
             {
-                var dinf = Directory.CreateDirectory(Path.Combine(ProjectPath, "Errors"));
-                var file = Path.Combine(ProjectPath, photo.PhotoFileName + ".jpg");
+                var visible = photo.Errors.Join(ErrorLayers.Where(layer => layer.IsVisible),
+                    error => error.ErrorCode, layer => layer.ErrorCode, (error, layer) => (error, layer)).ToList();
+                if (visible.Count == 0) continue;
 
-                using var bmp = new Bitmap(file);
-                using var graphics = Graphics.FromImage(bmp);
-                graphics.SmoothingMode = SmoothingMode.HighQuality;
-                DrawLines(photo, graphics);
-                var hasVisibleErrors = false;
-
-                foreach (var myError in photo.Errors)
+                using var bmp = new Bitmap(Path.Combine(ProjectPath, photo.PhotoFileName + ".jpg"));
+                using (var graphics = Graphics.FromImage(bmp))
                 {
-                    var screenPositions = myError.GetImageOutline(photo.PerspectiveCorrection, photo.Section);
-
-                    var points = new Point[screenPositions.Length];
-
-                    for (var i = 0; i < screenPositions.Length; i++)
+                    graphics.SmoothingMode = SmoothingMode.HighQuality;
+                    DrawLines(photo, graphics);
+                    float scale = Math.Max(1f, Math.Max(bmp.Width, bmp.Height) / 1600f);
+                    foreach (var (error, layer) in visible)
                     {
-                        points[i].X = (int)screenPositions[i].X;
-                        points[i].Y = (int)screenPositions[i].Y;
-                    }
-
-                    var areaColor = Color.FromArgb(100, 128, 128, 128);
-                    var on = false;
-
-                    foreach (var myLayer in ErrorLayers)
-                    {
-                        if (myLayer.ErrorCode == myError.ErrorCode)
-                        {
-                            areaColor = Color.FromArgb(128, myLayer.LayerColor.R, myLayer.LayerColor.G,
-                                myLayer.LayerColor.B);
-                            on = myLayer.IsVisible;
-                            break;
-                        }
-                    }
-
-                    if (on)
-                    {
-                        using var brush = new SolidBrush(areaColor);
-                        graphics.FillPolygon(brush, points);
-                        hasVisibleErrors = true;
+                        var outline = error.GetImageOutline(photo.PerspectiveCorrection, photo.Section);
+                        var points = Array.ConvertAll(outline, p => new Point((int)p.X, (int)p.Y));
+                        ErrorOverlay.Draw(graphics, points, error.ErrorCode, layer.LayerColor, scale);
                     }
                 }
-
-                if (hasVisibleErrors)
-                    bmp.Save(Path.Combine(dinf.FullName, photo.PhotoFileName + ".jpg"), ImageFormat.Jpeg);
+                var directory = Directory.CreateDirectory(Path.Combine(ProjectPath, "Errors"));
+                bmp.Save(Path.Combine(directory.FullName, photo.PhotoFileName + ".jpg"), ImageFormat.Jpeg);
             }
         }
     }

@@ -7,6 +7,7 @@ internal static class MetricRoadTests
 
     public static void Run()
     {
+        CheckObliqueBoundaryStations();
         foreach (double radius in new[] { 100.0, 40.0, 20.0, 10.0 })
             foreach (double direction in new[] { -1.0, 1.0 })
             {
@@ -38,7 +39,7 @@ internal static class MetricRoadTests
                 double full = correction.GetRoadArea(0, Width, 0, Length);
                 Close(Width * Length, full, 0.4, "Circular full-road area");
                 double sum = correction.GetRoadArea(0, 1, 2, 5) + correction.GetRoadArea(0, 1, 5, 8);
-                Close(correction.GetRoadArea(0, 1, 2, 8), sum, 0.001, "Area subdivision");
+                Close(correction.GetRoadArea(0, 1, 2, 8), sum, 1e-8, "Area subdivision");
                 Console.WriteLine($"Metric circle R={radius}, direction={direction}: max station error={maxStation:F4} m");
                 foreach (double initialWidth in new[] { 2.0, 6.0 })
                 {
@@ -68,6 +69,34 @@ internal static class MetricRoadTests
             }
         RunSShape();
         RunLegacyAndInvalidChecks();
+    }
+
+    private static void CheckObliqueBoundaryStations()
+    {
+        // Panoráma út, 8+40. The oblique near mark meets the two edges at different
+        // image heights. In v1 several right-edge stations shared the near corner.
+        var pc = new PerspectiveCorrection();
+        pc.NormalizeCurved(new List<Pos>
+        {
+            new(20, 331), new(121, 266), new(286, 162), new(349, 121), new(391, 86)
+        }, new List<Pos>
+        {
+            new(709, 452), new(641, 267), new(589, 158), new(567, 127), new(546, 97)
+        }, 10, 3);
+        Check(pc.UsesMetricRoadPlane, "The oblique section must retain its metric plane.");
+        for (int i = 0; i <= 100; i++)
+        foreach (double x in new[] { 0d, 1.5, 3 })
+        {
+            var road = new Pos(x, i / 10d);
+            Pos actual = pc.GetRealPosition(pc.GetScreenPosition(road));
+            Close(road.X, actual.X, 1e-7, "Oblique boundary lateral round trip");
+            Close(road.Y, actual.Y, 1e-7, "Oblique boundary station round trip");
+        }
+        pc.RoadModelVersion = 1;
+        var corner = pc.GetScreenPosition(new Pos(3, 0));
+        var next = pc.GetScreenPosition(new Pos(3, .1));
+        Check(Math.Abs(next.X - corner.X) + Math.Abs(next.Y - corner.Y) < 1e-7,
+            "Version 1 must retain the original footprint until explicit reprojection.");
     }
 
     private static PerspectiveCorrection Create(Func<double, double, Pos> road, int leftCount, int rightCount)
@@ -135,7 +164,7 @@ internal static class MetricRoadTests
         {
             project.ExportErrors(path);
             string[] columns = File.ReadAllLines(path)[1].Split('\t');
-            Check(columns[2] == "7", "Export must round the physical outer-curve area (6.9 m²) to 7, rather than 6.");
+            Close(6.9, double.Parse(columns[2]), 0.02, "Exported physical outer-curve area");
         }
         finally { File.Delete(path); }
 
@@ -143,15 +172,15 @@ internal static class MetricRoadTests
         using var writer = new StringWriter(); serializer.Serialize(writer, correction);
         using var reader = new StringReader(writer.ToString());
         var restored = (PerspectiveCorrection)serializer.Deserialize(reader)!;
-        Check(restored.RoadModelVersion == 1 && restored.UsesMetricRoadPlane, "Metric model version must survive XML round trip.");
+        Check(restored.RoadModelVersion == PerspectiveCorrection.CurrentRoadModelVersion && restored.UsesMetricRoadPlane, "Metric model version must survive XML round trip.");
         Close(correction.GetRoadArea(0, 1, 2, 8), restored.GetRoadArea(0, 1, 2, 8), 1e-8, "Serialized metric area");
-        string legacyXml = writer.ToString().Replace("<RoadModelVersion>1</RoadModelVersion>", "");
+        string legacyXml = writer.ToString().Replace($"<RoadModelVersion>{PerspectiveCorrection.CurrentRoadModelVersion}</RoadModelVersion>", "");
         using var legacyReader = new StringReader(legacyXml);
         var legacy = (PerspectiveCorrection)serializer.Deserialize(legacyReader)!;
         Check(legacy.RoadModelVersion == 0 && !legacy.UsesMetricRoadPlane, "Unversioned projects must retain legacy coordinates.");
         Close(6, legacy.GetRoadArea(0, 1, 2, 8), 1e-8, "Legacy area compatibility");
         legacy.NormalizeCurved(legacy.LeftEdgePoints, legacy.RightEdgePoints, Length, Width);
-        Check(legacy.RoadModelVersion == 1 && legacy.UsesMetricRoadPlane, "Explicit normalization must upgrade a legacy photo.");
+        Check(legacy.RoadModelVersion == PerspectiveCorrection.CurrentRoadModelVersion && legacy.UsesMetricRoadPlane, "Explicit normalization must upgrade a legacy photo.");
     }
 
     private static void RunLegacyAndInvalidChecks()

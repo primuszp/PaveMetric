@@ -59,7 +59,8 @@ Ezek sem terepi pontossági garanciák.
 A 10 m sugarú ívben egy 1 m széles külső folt a 2–8 m szelvények között
 analitikusan 6,9 m², a belső oldali párja 5,1 m². A korábbi szorzatos képlet mindkettőre
 6 m²-t adott. A teszt az új területképletet az analitikus eredménnyel ellenőrzi,
-és azt is vizsgálja, hogy az export a külső foltot egész m²-re kerekítve 7-ként írja ki.
+és azt is vizsgálja, hogy az exportban a külső folt területe megközelíti a 6,9 m²-t.
+A hibaterület-export legfeljebb három tizedesjegyet ír ki, így a kisebb hibák is látszanak.
 
 Futtatás:
 
@@ -86,7 +87,13 @@ bázishosszt, illetve jelentősen hosszirányú referenciát a kalibrálás elut
 
 ## Kompatibilitás és sikertelen illesztés
 
-Az újonnan normalizált fényképek `RoadModelVersion=1` értéket kapnak a projektben.
+Az újonnan normalizált fényképek `RoadModelVersion=2` értéket kapnak a projektben.
+A Panoráma út 8+40-es képén a ferde szelvényhatár miatt a bal szél több pontjának
+normálisa a jobb szél kijelölt végén kívülre esett. Az 1-es modell ezeket ugyanahhoz
+a jobb oldali végponthoz párosította. A 2-es modell a hiányzó párokat a szomszédos
+érvényes párok és a kijelölt sarok között, a jobb szélen haladva osztja el.
+A korábban mentett 1-es modellek eredeti leképezéssel nyílnak meg, így az explicit
+újranormalizálás az eredeti képpontokból vetítheti át a hibajelöléseket.
 A korábbi, verziómező nélküli fájlok továbbra is a régi modell szerint nyílnak meg,
 így a korábban rögzített hibák nem értelmeződnek át automatikusan.
 Az adott fénykép újranormalizálása kapcsolja be az új modellt, és automatikusan
@@ -146,3 +153,13 @@ nem garantált mérési hibaszázalék. A módszer nem oldja meg a magasságban 
 út, a változó szélesség, a rosszul kijelölt keresztmetszetek vagy a lencsetorzítás
 általános problémáját. Ismert terepi kontrollpontokkal végzett ellenőrzés továbbra
 is szükséges, ha igazolt mérési pontosság a cél.
+
+## Hibafedettség a kimutatásokban
+
+A program a szelvény határánál levágja a túlnyúló hibakörvonalat. Az egyes
+hibatípusok oszlopaiban az azonos kódú jelölések egyesített területe szerepel.
+A technológiai döntéshez a számításban részt vevő típusok közös lefedettségét
+használja. Kanyarnál a területszámítás a kalibrált útszélek minden töréspontját
+figyelembe veszi. A százalékos fedettség alapja az adott szelvény modellezett
+területe. A négyzetméteres export ezt az arányt a szomszédos szélességekből
+számolt, korrigált burkolatterületre alkalmazza.

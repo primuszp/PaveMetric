@@ -33,18 +33,6 @@ namespace PaveMetric
         /// <summary>Raised when the user ticks/unticks a type for the current project.</summary>
         public event Action<ErrorLayerControl, bool> EnabledInProjectChanged;
 
-        private static readonly Color[] _defaultColors =
-        {
-            Color.FromArgb(220,  50,  50),   // red
-            Color.FromArgb( 37, 99, 235),   // blue
-            Color.FromArgb( 22, 163,  74),   // green
-            Color.FromArgb(234, 111,  21),   // orange
-            Color.FromArgb(124,  58, 237),   // purple
-            Color.FromArgb(180, 105,  25),   // brown
-            Color.FromArgb( 13, 148, 136),   // teal
-            Color.FromArgb(219,  39, 119),   // pink
-        };
-
         public ErrorTypeToolbox(ErrorLayerGroup group)
         {
             _group = group;
@@ -286,7 +274,7 @@ namespace PaveMetric
             {
                 ErrorCode = code,
                 LayerName = name,
-                LayerColor = _defaultColors[_group.ErrorLayers.Count % _defaultColors.Length],
+                LayerColor = ErrorCatalog.SuggestColor(_group.ErrorLayers.Select(l => l.LayerColor)),
                 IsVisible = true,
             };
             _group.AddLayer(newLayer);
@@ -363,6 +351,8 @@ namespace PaveMetric
                 };
                 colorBtn.FlatAppearance.BorderColor = Theme.Border;
                 colorBtn.FlatAppearance.BorderSize = 1;
+                colorBtn.Paint += (s, e) => ErrorOverlay.DrawSwatch(e.Graphics, colorBtn.ClientRectangle,
+                    layer.ErrorCode, layer.LayerColor, colorBtn.DeviceDpi / 96f);
                 colorBtn.Click += (s, e) =>
                 {
                     using var dlg = new ColorDialog { Color = layer.LayerColor, FullOpen = true };
@@ -397,6 +387,7 @@ namespace PaveMetric
                         return;
                     }
                     layer.ErrorCode = newCode;
+                    colorBtn.Invalidate();
                     codeBox.Text = newCode.ToString();
                     owner.CodeChanged?.Invoke(oldCode, newCode);
                     owner.OnCatalogChanged();

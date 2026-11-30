@@ -123,11 +123,22 @@ dotnet run --project source\PaveMetric.GeometryTests -- --measurement-audit
 7. **Save** the project as a `.ppr` file.
 8. **Export** — generate text reports or rendered defect images.
 
+Use **Illesztéspróba** on a normalized photo to check the near or far station
+mark, or either pavement edge. Pick several well-spaced points on the visible
+feature. The grid is hidden while picking. The cross marks your point and the
+circle marks the closest point on the calibrated boundary. The status bar gives
+the latest distance, RMS and maximum in original photo pixels at any zoom.
+Picking a boundary starts a fresh sample set. Press Escape to return to editing.
+
+In top view, selecting a defect identifies a preserved photo outline or a rectangle
+aligned to the current grid. Switching views keeps the same defect selected.
+
 ### Defect editing shortcuts
 
 | Action | Input |
 |---|---|
 | Draw defect rectangle | Drag on image (active layer selected) |
+| Save project | `Ctrl+S` |
 | Cancel drawing | `Escape` |
 | Select defect | Click on a visible defect |
 | Resize defect | Drag a corner handle |
@@ -147,6 +158,14 @@ Photos should be named after their starting chainage, for example:
 ```
 
 The `+` character is stripped when parsing the section value.
+Folder import and project opening put photos in numeric section order. Both text
+exports follow that order. The defect report records areas in m² to three decimal
+places. For photos with no normalization and no recorded defects, the report leaves
+defect cells blank and the technology export leaves the three decision cells blank.
+Its pavement-area column still uses the entered dimensions. Both reports clip defect
+footprints to the calibrated section. Overlapping marks of the same type count once
+in that column. The technology thresholds use the combined footprint of all relevant
+types, so a patch tagged with two types counts once toward the threshold.
 
 ---
 

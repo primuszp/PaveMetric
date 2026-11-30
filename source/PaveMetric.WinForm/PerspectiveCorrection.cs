@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Collections.Generic;
 using System.Drawing;
 using System.Drawing.Imaging;
@@ -10,6 +10,7 @@ namespace PaveMetric
     [Serializable]
     public class PerspectiveCorrection
     {
+        public const int CurrentRoadModelVersion = 2;
         private double _pavementWidth;
         private double _length;
         // The cached curved model is scaled by these, so a change must rebuild it.
@@ -53,49 +54,68 @@ namespace PaveMetric
         public double GetImagePolygonArea(IReadOnlyList<Pos> outline)
         {
             if (outline == null || outline.Count < 3 || !HasValidGeometry()) return 0;
-            CurvedGeometry geometry = HasCurvedGeometry() ? GetCurvedGeometry() : null;
-            Pos Map(Pos p) => geometry?.HasMetricPlane == true ? geometry.ToMetric(p) : GetRealPosition(p);
-            Pos origin = Map(outline[0]), previous = origin;
-            if (!double.IsFinite(origin.X + origin.Y)) return 0;
+            return PolygonArea(GetPhysicalImageOutline(outline));
+        }
+
+        internal List<Pos> GetPhysicalImageOutline(IReadOnlyList<Pos> outline)
+        {
+            var geometry = GetCurvedGeometry();
+            var result = new List<Pos>(outline.Count);
+            foreach (Pos point in outline)
+                result.Add(geometry?.HasMetricPlane == true ? geometry.ToMetric(point) : GetRealPosition(point));
+            return result;
+        }
+
+        private static double PolygonArea(IReadOnlyList<Pos> points)
+        {
+            if (points.Count < 3) return 0;
+            Pos origin = points[0], previous = points[1];
             double twiceArea = 0;
-            for (int i = 1; i < outline.Count; i++)
+            for (int i = 2; i < points.Count; i++)
             {
-                Pos current = Map(outline[i]);
-                if (!double.IsFinite(current.X + current.Y)) return 0;
+                Pos current = points[i];
                 twiceArea += (previous.X - origin.X) * (current.Y - origin.Y)
                     - (current.X - origin.X) * (previous.Y - origin.Y);
                 previous = current;
             }
-            return Math.Abs(twiceArea) / 2;
+            return double.IsFinite(twiceArea) ? Math.Abs(twiceArea) / 2 : 0;
         }
 
-        /// <summary>Physical area of a road-coordinate rectangle, including inner/outer curve scale.</summary>
-        public double GetRoadArea(double left, double right, double near, double far)
+        public double GetRoadArea(double left, double right, double near, double far) =>
+            PolygonArea(GetPhysicalRoadOutline(left, right, near, far));
+
+        internal List<Pos> GetPhysicalRoadOutline(double left, double right, double near, double far)
         {
+            var outline = new List<Pos>();
             if (!double.IsFinite(left + right + near + far) || right <= left || far <= near)
-                return 0;
-            CurvedGeometry geometry = HasCurvedGeometry() ? GetCurvedGeometry() : null;
+                return outline;
+            var geometry = GetCurvedGeometry();
             if (geometry?.HasMetricPlane != true)
-                return (right - left) * (far - near);
+                return new List<Pos> { new(left, near), new(right, near), new(right, far), new(left, far) };
+
             near = Math.Clamp(near, 0, Length);
             far = Math.Clamp(far, 0, Length);
-            if (far <= near) return 0;
-            double area = 0;
-            double a = left / PavementWidth, b = right / PavementWidth;
-            int segments = Math.Max(1, (int)Math.Ceiling((far - near) / Length * (geometry.Count - 1)));
-            geometry.GetCrossSectionAtRealY(near, out Pos l0, out Pos r0);
-            Pos p0 = new Pos(Lerp(l0.X, r0.X, a), Lerp(l0.Y, r0.Y, a));
-            Pos q0 = new Pos(Lerp(l0.X, r0.X, b), Lerp(l0.Y, r0.Y, b));
-            for (int i = 1; i <= segments; i++)
+            if (far <= near) return outline;
+            var otherSide = new List<Pos>();
+            void AddSection(double station)
             {
-                geometry.GetCrossSectionAtRealY(Lerp(near, far, (double)i / segments), out Pos l, out Pos r);
-                Pos p = new Pos(Lerp(l.X, r.X, a), Lerp(l.Y, r.Y, a));
-                Pos q = new Pos(Lerp(l.X, r.X, b), Lerp(l.Y, r.Y, b));
-                area += Math.Abs((p0.X * q0.Y - q0.X * p0.Y) + (q0.X * q.Y - q.X * q0.Y)
-                    + (q.X * p.Y - p.X * q.Y) + (p.X * p0.Y - p0.X * p.Y)) / 2;
-                p0 = p; q0 = q;
+                geometry.GetCrossSectionAtRealY(station, out Pos l, out Pos r);
+                Pos At(double x) => new Pos(Lerp(l.X, r.X, x / PavementWidth), Lerp(l.Y, r.Y, x / PavementWidth));
+                outline.Add(At(left));
+                otherSide.Add(At(right));
             }
-            return area;
+            AddSection(near);
+            // Within a strip both edges are linear. Include the original knots so
+            // cutting a curved patch into smaller intervals preserves its total area.
+            for (int i = 1; i < geometry.Count - 1; i++)
+            {
+                double station = geometry.GetRealYAt(i);
+                if (station > near && station < far) AddSection(station);
+            }
+            AddSection(far);
+            otherSide.Reverse();
+            outline.AddRange(otherSide);
+            return outline;
         }
 
         public PerspectiveCorrection()
@@ -104,6 +124,36 @@ namespace PaveMetric
             RightEdge = new Line();
             LeftEdgePoints = new List<Pos>();
             RightEdgePoints = new List<Pos>();
+        }
+
+        internal List<Pos> GetImageBoundary(RoadBoundary side)
+        {
+            var points = new List<Pos>();
+            if (!Normalized || !HasValidGeometry()) return points;
+            if (side == RoadBoundary.Near || side == RoadBoundary.Far)
+            {
+                double station = side == RoadBoundary.Near ? 0 : Length;
+                points.Add(GetScreenPosition(new Pos(0, station)));
+                points.Add(GetScreenPosition(new Pos(PavementWidth, station)));
+                return points;
+            }
+
+            var geometry = GetCurvedGeometry();
+            if (geometry != null)
+            {
+                for (int i = 0; i < geometry.Count; i++)
+                {
+                    geometry.GetCrossSectionAt(i, out Pos left, out Pos right);
+                    points.Add(geometry.ToScreen(side == RoadBoundary.Left ? left : right));
+                }
+            }
+            else
+            {
+                double x = side == RoadBoundary.Left ? 0 : PavementWidth;
+                points.Add(GetScreenPosition(new Pos(x, 0)));
+                points.Add(GetScreenPosition(new Pos(x, Length)));
+            }
+            return points;
         }
 
         public Line[] GetNet()
@@ -216,7 +266,7 @@ namespace PaveMetric
         public void Normalize(Line[] lines, double length, double width)
         {
             Normalized = false;
-            if (lines == null || lines.Length < 4 || length <= 0.0 || width <= 0.0)
+            if (lines == null || lines.Length < 4 || !ValidDimensions(length, width))
                 return;
 
             Line farLine = lines[0];
@@ -227,7 +277,8 @@ namespace PaveMetric
             if (!TryGetLineIntersection(nearLine, leftLine, out Pos nearLeft)
                 || !TryGetLineIntersection(nearLine, rightLine, out Pos nearRight)
                 || !TryGetLineIntersection(farLine, leftLine, out Pos farLeft)
-                || !TryGetLineIntersection(farLine, rightLine, out Pos farRight))
+                || !TryGetLineIntersection(farLine, rightLine, out Pos farRight)
+                || !IsConvexSection(nearLeft, nearRight, farRight, farLeft))
                 return;
 
             Length = length;
@@ -243,13 +294,25 @@ namespace PaveMetric
             RightEdge.P1 = ClonePoint(farRight);
             LeftEdgePoints = new List<Pos> { ClonePoint(nearLeft), ClonePoint(farLeft) };
             RightEdgePoints = new List<Pos> { ClonePoint(nearRight), ClonePoint(farRight) };
-            RoadModelVersion = 1;
+            RoadModelVersion = CurrentRoadModelVersion;
             InvalidateCurvedGeometry();
-            Normalized = true;
+            Normalized = HasValidGeometry();
         }
 
-        private static bool TryGetLineIntersection(Line first, Line second, out Pos intersection)
+        private static bool IsConvexSection(Pos a, Pos b, Pos c, Pos d)
         {
+            static double Turn(Pos p, Pos q, Pos r) =>
+                (q.X - p.X) * (r.Y - q.Y) - (q.Y - p.Y) * (r.X - q.X);
+            double ab = Turn(a, b, c), bc = Turn(b, c, d), cd = Turn(c, d, a), da = Turn(d, a, b);
+            return (ab > 1e-9 && bc > 1e-9 && cd > 1e-9 && da > 1e-9)
+                || (ab < -1e-9 && bc < -1e-9 && cd < -1e-9 && da < -1e-9);
+        }
+
+        internal static bool TryGetLineIntersection(Line first, Line second, out Pos intersection)
+        {
+            intersection = null;
+            if (first?.P0 == null || first.P1 == null || second?.P0 == null || second.P1 == null)
+                return false;
             double ax = first.P1.X - first.P0.X;
             double ay = first.P1.Y - first.P0.Y;
             double bx = second.P1.X - second.P0.X;
@@ -276,7 +339,7 @@ namespace PaveMetric
         public void NormalizeCurved(List<Pos> leftEdgePoints, List<Pos> rightEdgePoints, Line nearLine, Line farLine, double length, double width)
         {
             Normalized = false;
-            if (!HasValidEdgePoints(leftEdgePoints) || !HasValidEdgePoints(rightEdgePoints) || length <= 0.0 || width <= 0.0)
+            if (!HasValidEdgePoints(leftEdgePoints) || !HasValidEdgePoints(rightEdgePoints) || !ValidDimensions(length, width))
                 return;
 
             Length = length;
@@ -294,10 +357,13 @@ namespace PaveMetric
             LeftEdge.P1 = ClonePoint(LeftEdgePoints[LeftEdgePoints.Count - 1]);
             RightEdge.P0 = ClonePoint(RightEdgePoints[0]);
             RightEdge.P1 = ClonePoint(RightEdgePoints[RightEdgePoints.Count - 1]);
+            if (leftEdgePoints.Count == 2 && rightEdgePoints.Count == 2
+                && !IsConvexSection(LeftEdge.P0, RightEdge.P0, RightEdge.P1, LeftEdge.P1))
+                return;
             NearDistance = (LeftEdge.P0.Y + RightEdge.P0.Y) / 2.0;
             FarDistance = (LeftEdge.P1.Y + RightEdge.P1.Y) / 2.0;
 
-            RoadModelVersion = 1;
+            RoadModelVersion = CurrentRoadModelVersion;
             InvalidateCurvedGeometry();
             TopViewNearRealY = 0.0;
             TopViewFarRealY = Length;
@@ -617,10 +683,13 @@ namespace PaveMetric
                 Lerp(NearDistance, FarDistance, t));
         }
 
+        internal static bool ValidDimensions(double length, double width) =>
+            double.IsFinite(length) && double.IsFinite(width) && length > 0 && width > 0;
+
         private bool HasValidGeometry()
         {
-            bool hasBaseGeometry = PavementWidth > 0.0
-                && Length > 0.0
+            bool hasBaseGeometry = ValidDimensions(Length, PavementWidth)
+                && LeftEdge?.P0 != null && LeftEdge.P1 != null && RightEdge?.P0 != null && RightEdge.P1 != null
                 && Math.Abs(NearDistance - FarDistance) > 1e-9
                 && Math.Abs(RightEdge.P0.X - LeftEdge.P0.X) > 1e-9
                 && Math.Abs(RightEdge.P1.X - LeftEdge.P1.X) > 1e-9;
@@ -652,7 +721,7 @@ namespace PaveMetric
 
             foreach (Pos point in points)
             {
-                if (!double.IsFinite(point.X) || !double.IsFinite(point.Y))
+                if (point == null || !double.IsFinite(point.X) || !double.IsFinite(point.Y))
                     return false;
             }
 
@@ -711,11 +780,11 @@ namespace PaveMetric
         private CurvedGeometry GetCurvedGeometry()
         {
             if (!HasCurvedGeometry() || !HasValidEdgePoints(LeftEdgePoints) || !HasValidEdgePoints(RightEdgePoints)
-                || PavementWidth <= 0.0 || Length <= 0.0)
+                || !ValidDimensions(Length, PavementWidth))
                 return null;
 
             if (_curvedGeometry == null || _curvedGeometry.IsStale(LeftEdgePoints, RightEdgePoints, PavementWidth, Length))
-                _curvedGeometry = CurvedGeometry.Build(LeftEdgePoints, RightEdgePoints, PavementWidth, Length, RoadModelVersion >= 1);
+                _curvedGeometry = CurvedGeometry.Build(LeftEdgePoints, RightEdgePoints, PavementWidth, Length, RoadModelVersion);
 
             return _curvedGeometry;
         }
@@ -1163,8 +1232,9 @@ namespace PaveMetric
                     || _sourceLength != length;
             }
 
-            public static CurvedGeometry Build(List<Pos> leftPoints, List<Pos> rightPoints, double width, double length, bool useMetric)
+            public static CurvedGeometry Build(List<Pos> leftPoints, List<Pos> rightPoints, double width, double length, int modelVersion)
             {
+                bool useMetric = modelVersion >= 1;
                 List<Pos> smoothLeft = GetSmoothEdgePoints(leftPoints);
                 List<Pos> smoothRight = GetSmoothEdgePoints(rightPoints);
                 RoadPlaneModel plane = useMetric ? RoadPlaneModel.Fit(smoothLeft, smoothRight, width, length) : null;
@@ -1179,7 +1249,7 @@ namespace PaveMetric
                             _sourceWidth = width, _sourceLength = length };
                     Pos[] leftGround = RoadPlaneModel.Resample(smoothLeft.ConvertAll(plane.ToGround), SectionCount);
                     Pos[] rightGround = RoadPlaneModel.Resample(smoothRight.ConvertAll(plane.ToGround), SectionCount * 2 - 1);
-                    Pos[] rightPaired = RoadPlaneModel.PairOffsets(leftGround, rightGround);
+                    Pos[] rightPaired = RoadPlaneModel.PairOffsets(leftGround, rightGround, modelVersion >= 2);
                     double[] station = new double[SectionCount];
                     Pos previousCenter = null;
                     for (int i = 0; i < SectionCount; i++)

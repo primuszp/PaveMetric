@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Xml.Serialization;
 using System.Collections.Generic;
 using System.Linq;
@@ -35,7 +35,8 @@ namespace PaveMetric
 
         /// <summary>Photo-pixel boundary retained when changing coordinate models.</summary>
         public List<Pos> ImageOutline { get; set; }
-        public bool ShouldSerializeImageOutline() => ImageOutline?.Count >= 3;
+        [XmlIgnore] public bool HasImageOutline => ImageOutline?.Count >= 3;
+        public bool ShouldSerializeImageOutline() => HasImageOutline;
 
         public Pos[] GetImageOutline(PerspectiveCorrection correction, double section)
         {
@@ -50,9 +51,11 @@ namespace PaveMetric
                 : correction.GetRoadArea(Left + correction.PavementWidth / 2,
                     Right + correction.PavementWidth / 2, StartSection - section, EndSection - section);
 
-        public bool Contains(PerspectiveCorrection correction, double section, Pos imagePoint)
+        public bool Contains(PerspectiveCorrection correction, double section, Pos imagePoint) =>
+            ContainsPoint(GetImageOutline(correction, section), imagePoint);
+
+        internal static bool ContainsPoint(Pos[] polygon, Pos imagePoint)
         {
-            Pos[] polygon = GetImageOutline(correction, section);
             bool inside = false;
             for (int i = 0, j = polygon.Length - 1; i < polygon.Length; j = i++)
             {

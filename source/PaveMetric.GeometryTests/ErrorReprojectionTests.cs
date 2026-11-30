@@ -81,7 +81,7 @@ internal static class ErrorReprojectionTests
         {
             project.ExportErrors(exportPath);
             double totalArea = exportPhoto.PerspectiveCorrection.GetRoadArea(0, 4, 0, 10);
-            string expected = (40 * triangleArea / totalArea).ToString("0");
+            string expected = (40 * triangleArea / totalArea).ToString("0.###");
             Check(File.ReadAllLines(exportPath)[1].Split('\t')[2] == expected, "Export must use the preserved footprint's physical area.");
         }
         finally { File.Delete(exportPath); }

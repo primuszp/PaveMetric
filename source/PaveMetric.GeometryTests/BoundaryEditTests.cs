@@ -72,8 +72,33 @@ internal static class BoundaryEditTests
                     && Math.Abs(footprint[i].Y - error.ImageOutline[i].Y) < 1e-9,
                     "Re-normalizing with a new boundary moved an error on the photo.");
             Check(Math.Abs(error.StartSection - 1002) > 1e-3, "Stations must follow the new boundary.");
+            CheckTilt(drawing, 0);
+            CheckTilt(drawing, 1);
         }
         finally { ((Form)Field(main, "_errorTypeToolbox")).Dispose(); }
+    }
+
+    private static void CheckTilt(DrawingArea drawing, int index)
+    {
+        var edges = new[] { drawing.LeftEdgeCurvePoints, drawing.RightEdgeCurvePoints };
+        var border = drawing.Lines[index];
+        var pivot = new Pos((border.P0.X + border.P1.X) / 2, (border.P0.Y + border.P1.Y) / 2);
+        var ends = edges.Select(points => index == 0 ? points[^1] : points[0]).ToArray();
+        const double angle = 0.015;
+        Invoke(drawing, "SetBoundaryAngle", index, pivot, angle);
+        for (int side = 0; side < edges.Length; side++)
+        {
+            var points = edges[side];
+            Pos end = index == 0 ? points[^1] : points[0], adjacent = index == 0 ? points[^2] : points[1];
+            Pos original = ends[side];
+            Check(Math.Abs(end.Y - pivot.Y - Math.Tan(angle) * (end.X - pivot.X)) < 1e-6,
+                "Corner must lie on the tilted boundary.");
+            Check(Math.Abs((end.X - adjacent.X) * (original.Y - adjacent.Y)
+                - (end.Y - adjacent.Y) * (original.X - adjacent.X)) < 1e-5,
+                "Tilting a boundary must keep its corner on the marked pavement edge.");
+        }
+        Invoke(drawing, "ResetBoundaryToHorizontal", index);
+        Check(Math.Abs(border.P0.Y - border.P1.Y) < 1e-7, "Reset must produce a horizontal boundary.");
     }
 
     private static void Check(bool condition, string message) { if (!condition) throw new InvalidOperationException(message); }

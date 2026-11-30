@@ -142,7 +142,7 @@ namespace PaveMetric
 
         // Pair offsets using the mean of their tangents. A nearest point on a polygon
         // sticks to a vertex for a finite interval, collapsing stations at the inner edge.
-        internal static Pos[] PairOffsets(Pos[] left, Pos[] right)
+        internal static Pos[] PairOffsets(Pos[] left, Pos[] right, bool ordered)
         {
             Pos Tangent(Pos[] line, int i)
             {
@@ -154,10 +154,29 @@ namespace PaveMetric
             for (int j = 0; j < right.Length; j++) tangents[j] = Tangent(right, j);
             var paired = new Pos[left.Length];
             paired[0] = right[0]; paired[paired.Length - 1] = right[right.Length - 1];
+            int previousAnchor = 0;
+            double previousRightIndex = 0;
+            void ConnectTo(int anchor, double rightIndex)
+            {
+                // An oblique painted boundary can cut off the normal intersection.
+                // Distribute the missing stations along the right edge up to the
+                // next usable normal, keeping both measured corners as anchors.
+                for (int i = previousAnchor + 1; i < anchor; i++)
+                {
+                    double fraction = (double)(i - previousAnchor) / (anchor - previousAnchor);
+                    double at = previousRightIndex + fraction * (rightIndex - previousRightIndex);
+                    int j = Math.Min((int)at, right.Length - 2);
+                    paired[i] = new Pos(right[j].X + (at - j) * (right[j + 1].X - right[j].X),
+                        right[j].Y + (at - j) * (right[j + 1].Y - right[j].Y));
+                }
+                previousAnchor = anchor;
+                previousRightIndex = rightIndex;
+            }
             for (int i = 1; i < left.Length - 1; i++)
             {
                 Pos p = left[i], tangent = Tangent(left, i);
                 double best = double.PositiveInfinity;
+                double bestIndex = 0;
                 for (int j = 0; j < right.Length - 1; j++)
                 {
                     double DotAt(double t)
@@ -177,13 +196,21 @@ namespace PaveMetric
                         else low = middle;
                     }
                     double amount = (low + high) / 2;
+                    double index = j + amount;
+                    if (ordered && (index <= previousRightIndex + 1e-6 || index >= right.Length - 1 - 1e-6))
+                        continue;
                     Pos candidate = new Pos(right[j].X + amount * (right[j + 1].X - right[j].X),
                         right[j].Y + amount * (right[j + 1].Y - right[j].Y));
                     double distance = Distance(p, candidate);
-                    if (distance < best) { best = distance; paired[i] = candidate; }
+                    if (distance < best) { best = distance; paired[i] = candidate; bestIndex = index; }
                 }
-                if (paired[i] == null) paired[i] = Closest(right, p);
+                if (ordered)
+                {
+                    if (paired[i] != null) ConnectTo(i, bestIndex);
+                }
+                else if (paired[i] == null) paired[i] = Closest(right, p);
             }
+            if (ordered) ConnectTo(left.Length - 1, right.Length - 1);
             return paired;
         }
 

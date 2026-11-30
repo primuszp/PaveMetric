@@ -1,4 +1,4 @@
-﻿namespace PaveMetric
+namespace PaveMetric
 {
     partial class MainForm
     {
@@ -223,10 +223,11 @@
             // 
             // label_Coords
             // 
-            this.label_Coords.AutoSize = false;
+            this.label_Coords.Spring = true;
+            this.label_Coords.TextAlign = System.Drawing.ContentAlignment.MiddleLeft;
             this.label_Coords.Name = "label_Coords";
             this.label_Coords.Size = new System.Drawing.Size(200, 17);
-            this.label_Coords.Text = "0,00 ; 0,00";
+            this.label_Coords.Text = "";
             // 
             // tabControl_Main
             // 
@@ -294,7 +295,7 @@
             this.button_FirstNonNormalized.ImageTransparentColor = System.Drawing.Color.Magenta;
             this.button_FirstNonNormalized.Name = "button_FirstNonNormalized";
             this.button_FirstNonNormalized.Size = new System.Drawing.Size(28, 30);
-            this.button_FirstNonNormalized.Text = "Ugrás az utolsóra";
+            this.button_FirstNonNormalized.Text = "Első nem normalizált szelvény";
             this.button_FirstNonNormalized.Click += new System.EventHandler(this.button_FirstNonNormalized_Click);
             // 
             // button_Previous

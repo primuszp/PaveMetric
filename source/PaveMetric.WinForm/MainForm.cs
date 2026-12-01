@@ -1,12 +1,9 @@
 using System;
 using System.Drawing;
 using System.Globalization;
-using System.Text;
 using System.Threading.Tasks;
 using System.Windows.Forms;
 using System.IO;
-using System.Xml;
-using System.Xml.Serialization;
 using System.Collections.Generic;
 using System.Linq;
 
@@ -15,12 +12,17 @@ namespace PaveMetric
     public partial class MainForm : Form
     {
         Project _project = new Project();
+        byte[] savedProjectStamp;
         readonly Stack<EditOperation> _undoStack = new Stack<EditOperation>();
         readonly Stack<EditOperation> _redoStack = new Stack<EditOperation>();
+        bool _loadingCalibration;
+        Action _beforeBoundaryEdit;
         Bitmap _perspectiveBitmap;
         Bitmap _topViewBitmap;
         readonly object _prefetchSync = new object();
         string _prefetchFileName;
+        string _requestedPrefetch;
+        bool _prefetchRunning;
         Bitmap _prefetchBitmap;
         ErrorTypeToolbox _errorTypeToolbox;
         ToolStripButton _button_ErrorTypes;
@@ -31,10 +33,76 @@ namespace PaveMetric
         };
         readonly ToolTip toolTip_Dimensions = new ToolTip();
 
+        readonly Label anchorCaption = new Label { Text = "Új jelölés rögzítése" };
+        readonly ComboBox anchorPicker = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList };
+        readonly Label photoNotice = new Label { Dock = DockStyle.Top, AutoSize = true, Visible = false,
+            Padding = new Padding(7, 4, 7, 4), BackColor = Color.LemonChiffon, ForeColor = Color.FromArgb(72, 43, 0),
+            AccessibleRole = AccessibleRole.StaticText };
+        private sealed record CalibrationIssue(string Message, params RoadBoundary[] Sides);
+        readonly Dictionary<PavementPhoto, CalibrationIssue> calibrationIssues = new();
+        string deletionResult;
+        bool pendingEdgeWarning;
+        DefectAnchor newErrorAnchor = DefectAnchor.Photo;
+
+        void RefreshAnchorPicker()
+        {
+            var selected = drawingArea.SelectedError;
+            anchorCaption.Text = selected == null ? "Új jelölés rögzítése" : "Kijelölt hiba rögzítése";
+            anchorPicker.AccessibleName = anchorCaption.Text;
+            anchorPicker.Enabled = drawingArea.Photo != null && _project.ActualPhoto?.PerspectiveCorrection.Normalized == true;
+            anchorPicker.SelectedIndex = (int)(selected?.Anchor ?? newErrorAnchor);
+        }
+
+        void CommitAnchorChoice()
+        {
+            var next = (DefectAnchor)anchorPicker.SelectedIndex;
+            var selected = drawingArea.SelectedError;
+            if (selected == null)
+            {
+                newErrorAnchor = next;
+                if (drawingArea.OutlineVertexCount > 0 && next != DefectAnchor.Photo)
+                    drawingArea.Command = 10;
+                if (drawingArea.Command == 10 && drawingArea.ActualError != null)
+                    drawingArea.ActualError.Anchor = next;
+            }
+            else if (selected.Anchor != next)
+            {
+                var before = selected.Clone();
+                var photo = _project.ActualPhoto;
+                selected.ChangeAnchor(next, photo.PerspectiveCorrection, photo.Section);
+                var after = selected.Clone();
+                RecordDefectOperation(() => selected.CopyBoundsFrom(before), () => selected.CopyBoundsFrom(after));
+            }
+            UpdateCoordinateStatus();
+            drawingArea.Focus();
+        }
+
         public MainForm()
         {
             InitializeComponent();
+            var pane = splitContainer1.Panel2;
+            pane.Controls.Add(photoNotice);
+            photoNotice.SendToBack();
+            pane.Resize += (_, _) => photoNotice.MaximumSize = new Size(Math.Max(1, pane.ClientSize.Width), 0);
+            photoNotice.MaximumSize = new Size(Math.Max(1, pane.ClientSize.Width), 0);
+            anchorPicker.Items.AddRange(new[] { "Fotóhoz kötött körvonal", "Szelvényhez kötött sáv" });
+            anchorPicker.SelectedIndex = 0;
+            anchorPicker.SelectionChangeCommitted += (s, e) => CommitAnchorChoice();
+            toolTip_Dimensions.SetToolTip(anchorPicker, "Újranormalizáláskor a fotókörvonal képpontjai vagy a sáv szelvény- és oldalhatárai maradnak meg. Sávra váltáskor a körvonal befoglaló téglalapja érvényesül. Ctrl+Z: visszavonás.");
+            button_ToggleView.DisplayStyle = ToolStripItemDisplayStyle.ImageAndText;
+            button_ToggleView.Image = AppIcons.Get("Top");
+            _fitCheck.Image = AppIcons.Get("Fit");
+            AppIcons.Set(button_Double, "Dense"); AppIcons.Set(button_Half, "Sparse");
+            AppIcons.Set(button_ApplyToAll, "Apply");
+            button_ApplyToAll.Text = "Másolás szelvényekre…";
+            button_Half.Text = "Méret ½"; button_Double.Text = "Méret ×2";
+            button_Half.AccessibleName = "Szakaszhossz és szélesség felezése";
+            button_Double.AccessibleName = "Szakaszhossz és szélesség duplázása";
+            toolTip_Dimensions.SetToolTip(button_Double, "Szakaszhossz és szélesség kétszerezése");
+            toolTip_Dimensions.SetToolTip(button_Half, "Szakaszhossz és szélesség felezése");
 
+            button_SaveAs.Click += (s, e) => SaveProjectAs();
+            FormClosing += (s, e) => { if (!e.Cancel) e.Cancel = !ConfirmLeavingProject(); };
             Load += new EventHandler(MainForm_Load);
             FormClosed += MainForm_FormClosed;
         }
@@ -57,7 +125,16 @@ namespace PaveMetric
 
             drawingArea.OnDrawingAreaMouseMove += new DrawingArea.MouseMoveEventHandler(drawingArea_OnMouseMove);
             drawingArea.OnCommandStateChanged += new DrawingArea.CommandEventHAndler(drawingArea_OnCommandStateChanged);
+            drawingArea.OutlineCompleted += AddDrawnError;
+            drawingArea.OutlineProblem += message => label_Coords.Text = message;
             drawingArea.ErrorEditCompleted += drawingArea_ErrorEditCompleted;
+            drawingArea.BoundaryEditStarting += () => _beforeBoundaryEdit = CaptureNormalizationState();
+            drawingArea.TiltCancelled += () =>
+            {
+                var restore = _beforeBoundaryEdit;
+                _beforeBoundaryEdit = null;
+                restore?.Invoke();
+            };
             drawingArea.CurveEditCompleted += drawingArea_CurveEditCompleted;
 
             foreach (ErrorType type in ErrorCatalog.Load())
@@ -99,7 +176,8 @@ namespace PaveMetric
 
             _button_ErrorTypes = new ToolStripButton("Hibatípusok")
             {
-                DisplayStyle = ToolStripItemDisplayStyle.Text,
+                Image = AppIcons.Get("Layers"),
+                DisplayStyle = ToolStripItemDisplayStyle.ImageAndText,
                 AutoToolTip = false,
                 ToolTipText = "Projekt hibatípusainak kiválasztása és a hibakatalógus szerkesztése",
                 CheckOnClick = true,
@@ -135,15 +213,37 @@ namespace PaveMetric
                 }
             };
 
-            toolStrip1.Items.Add(new ToolStripSeparator());
-            toolStrip1.Items.Add(_button_ErrorTypes);
+            projectToolStrip.Items.Add(_button_ErrorTypes);
+            var layersButton = new Button { Text = "Hibatípusok…", TabIndex = 9,
+                Anchor = AnchorStyles.Left | AnchorStyles.Right | AnchorStyles.Top };
+            AppIcons.Set(layersButton, "Layers");
+            layersButton.SetBounds(anchorPicker.Left, anchorPicker.Bottom + 3, anchorPicker.Width,
+                Math.Max(20, errorLayerGroup.Top - anchorPicker.Bottom - 6));
+            layersButton.Click += (_, _) => _button_ErrorTypes.PerformClick();
+            splitContainer1.Panel1.Controls.Add(layersButton);
             toolStrip1.Items.Insert(toolStrip1.Items.IndexOf(button_ToggleView) + 1, _fitCheck);
             foreach (RoadBoundary side in Enum.GetValues<RoadBoundary>())
-                _fitCheck.DropDownItems.Add(BoundaryProbe.NameOf(side), null, (s, e) => StartFitCheck(side));
+                _fitCheck.DropDownItems.Add(BoundaryProbe.NameOf(side), AppIcons.Get(side.ToString()), (s, e) => StartFitCheck(side));
             _fitCheck.DropDownItems.Add(new ToolStripSeparator());
-            _fitCheck.DropDownItems.Add("Próba befejezése", null, (s, e) => drawingArea.Command = 0);
+            _fitCheck.DropDownItems.Add("Utolsó mentett pont eltávolítása", AppIcons.Get("Remove"), (s, e) =>
+            {
+                var photo = _project.ActualPhoto;
+                if (photo == null || drawingArea.Probe == null) return;
+                var side = drawingArea.Probe.Side;
+                int index = photo.FitPoints.FindLastIndex(p => p.Side == side);
+                if (index < 0) return;
+                var removed = photo.FitPoints[index];
+                photo.FitPoints.RemoveAt(index);
+                RecordOperation(() => photo.FitPoints.Insert(index, removed), () => photo.FitPoints.Remove(removed));
+                drawingArea.StartProbe(side);
+            });
+            drawingArea.FitPointAdded += (photo, point) => RecordOperation(
+                () => photo.FitPoints.Remove(point), () => photo.FitPoints.Add(point));
+            InitializeReviewMenu();
+            InitializeMeasurementsMenu();
+            _fitCheck.DropDownItems.Add("Próba befejezése", AppIcons.Get("Stop"), (s, e) => drawingArea.Command = 0);
             drawingArea.InspectionChanged += (s, e) => UpdateCoordinateStatus();
-            UpdateCoordinateStatus();
+            UpdateControls();
         }
 
         ErrorLayerControl AddErrorLayer(ErrorType type)
@@ -262,9 +362,14 @@ namespace PaveMetric
         {
             ErrorLayerControl layer = sender as ErrorLayerControl;
             errorLayerGroup.SetActiveLayer(layer);
+            if (_perspectiveBitmap == null || _project.ActualPhoto?.PerspectiveCorrection.Normalized != true) return;
             drawingArea.ActualError = new SurfaceError();
             drawingArea.ActualError.ErrorCode = layer.ErrorCode;
+            layer.IsVisible = true;
+            deletionResult = null;
             drawingArea.Command = 11;
+            drawingArea.Focus();
+            UpdateCoordinateStatus();
         }
 
         void ErrorLayer_OnVisibleStateChanged(object sender, EventArgs e)
@@ -278,42 +383,51 @@ namespace PaveMetric
         {
             ErrorLayerControl layer = sender as ErrorLayerControl;
             errorLayerGroup.SetActiveLayer(layer);
-            if (_project.ActualPhoto?.PerspectiveCorrection.Normalized != true)
+            if (_perspectiveBitmap == null || _project.ActualPhoto?.PerspectiveCorrection.Normalized != true)
             {
                 UpdateCoordinateStatus();
                 return;
             }
+            layer.IsVisible = true;
             drawingArea.Command = 10;
             drawingArea.AreaColor = Color.FromArgb(128, layer.LayerColor.R, layer.LayerColor.G, layer.LayerColor.B);
-            drawingArea.ActualError = new SurfaceError();
-            drawingArea.ActualError.ErrorCode = layer.ErrorCode;
+            drawingArea.ActualError = new SurfaceError { ErrorCode = layer.ErrorCode, Anchor = newErrorAnchor };
+            drawingArea.Focus();
+            UpdateCoordinateStatus();
+        }
+
+        private void AddDrawnError(SurfaceError error)
+        {
+            var photo = _project.ActualPhoto;
+            int index = photo.Errors.Count;
+            photo.Errors.Add(error);
+            RecordDefectOperation(() => photo.Errors.Remove(error),
+                () => photo.Errors.Insert(Math.Min(index, photo.Errors.Count), error));
+            drawingArea.Command = 0;
+            drawingArea.SelectError(error);
+            drawingArea.ActualError = null;
         }
 
         void drawingArea_OnCommandStateChanged(object sender, CommandEventArgs e)
         {
-            if (e.Command == 6)
+            if (e.Command == 6 || (e.Command >= 1 && e.Command <= 4 && e.SubCommand == 1))
             {
-                MarkPerspectiveDirty();
-                return;
-            }
-
-            if (e.Command <= 4 && e.Command > 0)
-            {
-                if (e.Command == 3 && e.SubCommand == 1)
-                    SetCurveFromLine(drawingArea.LeftEdgeCurvePoints, drawingArea.Lines[2], drawingArea.Lines[1].P0.Y, drawingArea.Lines[0].P0.Y);
-                else if (e.Command == 4 && e.SubCommand == 1)
-                    SetCurveFromLine(drawingArea.RightEdgeCurvePoints, drawingArea.Lines[3], drawingArea.Lines[1].P0.Y, drawingArea.Lines[0].P0.Y);
-                else if (e.Command == 1 || e.Command == 2)
-                    // keep the edges ending on the moved boundary so the change is visible right away
-                    SnapCurveEndpointsToBoundaries(
-                        drawingArea.LeftEdgeCurvePoints, drawingArea.RightEdgeCurvePoints,
+                if (e.Command == 3 || e.Command == 4)
+                {
+                    var edge = drawingArea.Lines[e.Command - 1];
+                    var points = e.Command == 3 ? drawingArea.LeftEdgeCurvePoints : drawingArea.RightEdgeCurvePoints;
+                    points.Clear();
+                    // Use the clicked points until both cross-sections are available.
+                    var near = edge.P0.Y >= edge.P1.Y ? edge.P0 : edge.P1;
+                    var far = edge.P0.Y >= edge.P1.Y ? edge.P1 : edge.P0;
+                    points.Add(new Pos(near.X, near.Y));
+                    points.Add(new Pos(far.X, far.Y));
+                }
+                if (e.Command != 6)
+                    SnapCurveEndpointsToBoundaries(drawingArea.LeftEdgeCurvePoints, drawingArea.RightEdgeCurvePoints,
                         drawingArea.Lines[1], drawingArea.Lines[0]);
-
-                // the photo now needs re-normalizing; the old correction still locates the
-                // recorded errors, so Normalize can carry them over to the new geometry
-                if (e.SubCommand == 1)
-                    MarkPerspectiveDirty();
-                drawingArea.RenderNeeded = true;
+                CompleteBoundaryEdit();
+                return;
             }
 
             if (e.Command == 10)
@@ -326,16 +440,7 @@ namespace PaveMetric
                         return;
                     }
 
-                    PavementPhoto photo = _project.ActualPhoto;
-                    int index = photo.Errors.Count;
-                    photo.Errors.Add(addedError);
-                    RecordOperation(
-                        () => photo.Errors.Remove(addedError),
-                        () => photo.Errors.Insert(Math.Min(index, photo.Errors.Count), addedError));
-
-                    drawingArea.Command = 0;
-                    drawingArea.SelectError(addedError);
-                    drawingArea.ActualError = null;
+                    AddDrawnError(addedError);
                 }
             }
 
@@ -345,7 +450,9 @@ namespace PaveMetric
                 {
                     double startSection = _project.ActualPhoto.Section;
                     SurfaceError deletedError = null;
-                    foreach (SurfaceError myError in _project.ActualPhoto.Errors)
+                    if (drawingArea.ActualError == null || !drawingArea.ErrorLayers.Any(l =>
+                        l.ErrorCode == drawingArea.ActualError.ErrorCode && l.IsVisible)) return;
+                    foreach (SurfaceError myError in _project.ActualPhoto.Errors.AsEnumerable().Reverse())
                     {
                         if (myError.ErrorCode == drawingArea.ActualError.ErrorCode)
                         {
@@ -365,11 +472,14 @@ namespace PaveMetric
                         PavementPhoto photo = _project.ActualPhoto;
                         int index = photo.Errors.IndexOf(deletedError);
                         photo.Errors.Remove(deletedError);
-                        RecordOperation(
+                        RecordDefectOperation(
                             () => photo.Errors.Insert(Math.Min(index, photo.Errors.Count), deletedError),
                             () => photo.Errors.Remove(deletedError));
+                        deletionResult = "Jelölés törölve. Ctrl+Z: visszavonás.";
                         drawingArea.RenderNeeded = true;
                     }
+                    else deletionResult = "Itt nincs törölhető jelölés ebből a típusból.";
+                    UpdateCoordinateStatus();
                 }
             }
 
@@ -377,29 +487,33 @@ namespace PaveMetric
 
         void drawingArea_CurveEditCompleted(object sender, CurveEditEventArgs e)
         {
-            List<Pos> points = e.Points;
-            List<Pos> before = e.Before;
-            List<Pos> after = e.After;
-            List<Pos> companion = e.CompanionPoints;
-            List<Pos> companionBefore = e.CompanionBefore;
-            List<Pos> companionAfter = e.CompanionAfter;
-            RecordOperation(
-                () =>
-                {
-                    RestorePoints(points, before);
-                    if (companion != null && companionBefore != null)
-                        RestorePoints(companion, companionBefore);
-                    MarkPerspectiveDirty();
-                },
-                () =>
-                {
-                    RestorePoints(points, after);
-                    if (companion != null && companionAfter != null)
-                        RestorePoints(companion, companionAfter);
-                    MarkPerspectiveDirty();
-                });
-            MarkPerspectiveDirty();
+            CompleteBoundaryEdit();
         }
+
+        private void CompleteBoundaryEdit()
+        {
+            var before = _beforeBoundaryEdit;
+            _beforeBoundaryEdit = null;
+            MarkPerspectiveDirty();
+            if (before != null) RecordOperation(before, CaptureNormalizationState());
+        }
+
+        private void SaveCalibrationDraft()
+        {
+            var photo = _project.ActualPhoto;
+            if (photo == null || _loadingCalibration || drawingArea.TopViewEnabled) return;
+            photo.Draft = new CalibrationDraft
+            {
+                Boundaries = drawingArea.Lines.Take(4).Select(CopyLine).ToArray(),
+                Left = ClonePoints(drawingArea.LeftEdgeCurvePoints),
+                Right = ClonePoints(drawingArea.RightEdgeCurvePoints),
+                LengthText = textBox_SectionLength.Text,
+                WidthText = textBox_PavementWidth.Text
+            };
+        }
+
+        private static Line CopyLine(Line line) => CreateLine(new Pos(line.P0.X, line.P0.Y),
+            new Pos(line.P1.X, line.P1.Y), line.LineColor, line.LineWidth);
 
         private static void RestorePoints(List<Pos> target, List<Pos> snapshot)
         {
@@ -414,19 +528,24 @@ namespace PaveMetric
         /// </summary>
         private void MarkPerspectiveDirty()
         {
-            if (drawingArea.Probe != null) drawingArea.Command = 0;
+            if (drawingArea.Probe != null || drawingArea.Command is 10 or 11) drawingArea.Command = 0;
             // Restore photo-coordinate boundary lines before invalidating the model.
             if (drawingArea.TopViewEnabled)
                 SetTopView(false);
 
             if (_project.ActualPhoto != null)
+            {
                 _project.ActualPhoto.PerspectiveCorrection.Normalized = false;
+                _project.ActualPhoto.ReopenAfterGeometryChange();
+            }
 
             if (drawingArea.Lines.Count > 4)
                 drawingArea.Lines.RemoveRange(4, drawingArea.Lines.Count - 4);
 
+            drawingArea.ClearErrorSelection();
+            SaveCalibrationDraft();
             DisposeTopViewBitmap();
-            button_ToggleView.Enabled = false;
+            button_Measure.Enabled = button_ToggleView.Enabled = false;
             button_ToggleView.Checked = false;
             button_Normalize.Checked = false;
             UpdateCoordinateStatus();
@@ -451,7 +570,7 @@ namespace PaveMetric
             SurfaceError error = e.Error;
             SurfaceError before = e.Before.Clone();
             SurfaceError after = e.After.Clone();
-            RecordOperation(
+            RecordDefectOperation(
                 () => error.CopyBoundsFrom(before),
                 () => error.CopyBoundsFrom(after));
         }
@@ -469,9 +588,41 @@ namespace PaveMetric
             drawingArea.Focus();
         }
 
+        private void ShowCalibrationIssue(CalibrationIssue issue)
+        {
+            calibrationIssues[_project.ActualPhoto] = issue;
+            button_Normalize.ToolTipText = label_Coords.Text = issue.Message;
+            RefreshPhotoNotice();
+        }
+
+        private void RefreshPhotoNotice()
+        {
+            var photo = _project.ActualPhoto;
+            string message = null;
+            CalibrationIssue issue = null;
+            if (photo != null && calibrationIssues.TryGetValue(photo, out issue)) message = issue.Message;
+            Color BoundaryColor(RoadBoundary side) => issue?.Sides.Contains(side) == true ? Theme.Warning : Color.Empty;
+            button_FarDistance.BackColor = BoundaryColor(RoadBoundary.Far);
+            button_NearDistance.BackColor = BoundaryColor(RoadBoundary.Near);
+            button_LeftEdge.BackColor = BoundaryColor(RoadBoundary.Left);
+            button_RightEdge.BackColor = BoundaryColor(RoadBoundary.Right);
+            if (!drawingArea.HasPendingEdge) pendingEdgeWarning = false;
+            if (pendingEdgeWarning) message = "Az útszélhez kattintson a második pontra. Esc: mégse.";
+            if (drawingArea.Command == 11 && drawingArea.ActualError != null)
+            {
+                string layer = _project.ErrorLayers.FirstOrDefault(l => l.ErrorCode == drawingArea.ActualError.ErrorCode)?.LayerName;
+                message = $"Törlési mód · {layer} · Kattintson a törlendő jelölésre. Esc: kilépés. {deletionResult}".TrimEnd();
+            }
+            if (drawingArea.Command == 5)
+                message = $"Szélesség kalibrálása · {textBox_MeasureBase.Text} mm. Jelölje ki a két végpontot ugyanabban a keresztmetszetben. Esc: kilépés.";
+            photoNotice.Text = message ?? "";
+            photoNotice.Visible = message != null;
+        }
+
         private void UpdateCoordinateStatus(Pos point = null)
         {
             var photo = _project.ActualPhoto;
+            if (point == null) { RefreshAssessmentMenu(); RefreshAnchorPicker(); RefreshPhotoNotice(); }
             if (point == null)
                 _fitCheck.Enabled = _perspectiveBitmap != null
                     && photo?.PerspectiveCorrection.Normalized == true && photo.PerspectiveCorrection.HasUsableCoordinates;
@@ -486,11 +637,26 @@ namespace PaveMetric
                     detail = "Jelölje a festés közepét vagy az aszfalt szélét több, egymástól távoli pontban.";
                 else
                     detail = $"Eltérés {probe.Distance:F1} px  |  {probe.Count} pont, négyzetes középeltérés {probe.Rms:F1} px, maximum {probe.Maximum:F1} px";
+                if (probe.Count > 0) detail += $"  |  Rögzítéskori középeltérés {probe.OriginalRms:F1} px";
+                if (probe.OutsideCount > 0) detail += $"  |  Határon túli mentett pont: {probe.OutsideCount}";
                 label_Coords.Text = $"{photo.PhotoFileName}  |  {target}  |  {detail}  |  Esc: vége";
                 return;
             }
             if (photo == null)
                 label_Coords.Text = "Nyisson meg egy projektet vagy képmappát.";
+            else if (_perspectiveBitmap == null && drawingArea.PavementPhoto == photo && !string.IsNullOrEmpty(_project.ProjectPath))
+                label_Coords.Text = $"{photo.PhotoFileName} · A fotó hiányzik vagy nem olvasható.";
+            else if (drawingArea.Command is >= 1 and <= 4)
+            {
+                string guide = drawingArea.Command switch
+                {
+                    1 => "Távoli határ · Kattintson a távoli keresztszelvényre.",
+                    2 => "Közeli határ · Kattintson a közeli keresztszelvényre.",
+                    3 => "Bal útszél · " + (drawingArea.HasPendingEdge ? "Kattintson a második pontra." : "Kattintson az első pontra."),
+                    _ => "Jobb útszél · " + (drawingArea.HasPendingEdge ? "Kattintson a második pontra." : "Kattintson az első pontra.")
+                };
+                label_Coords.Text = $"{photo.PhotoFileName}  |  {guide}  |  Esc: mégse";
+            }
             else if (!photo.PerspectiveCorrection.Normalized)
                 label_Coords.Text = $"{photo.PhotoFileName}  |  A hibajelöléshez állítsa be a határokat és normalizálja a képet.";
             else
@@ -499,10 +665,16 @@ namespace PaveMetric
                 label_Coords.Text = real != null && double.IsFinite(real.X + real.Y)
                     ? $"{photo.PhotoFileName}  |  Bal széltől: {real.X:F2} m  |  Szelvény: {photo.Section + real.Y:F2} m"
                     : photo.PhotoFileName;
-                if (drawingArea.TopViewEnabled && drawingArea.SelectedError is SurfaceError selected)
-                    label_Coords.Text += selected.HasImageOutline
-                        ? "  |  Megőrzött fotókörvonal · az új rácshoz képest ferde lehet."
-                        : "  |  Az aktuális rácshoz igazodó téglalap.";
+                if (drawingArea.SelectedError is SurfaceError selected)
+                    label_Coords.Text += selected.Anchor == DefectAnchor.Photo
+                        ? "  |  Fotóhoz kötve · a körvonal a fotón marad."
+                        : "  |  Szelvényhez kötve · a sáv méretei az új rácson is megmaradnak.";
+                else if (drawingArea.Command == 10)
+                    label_Coords.Text += drawingArea.OutlineVertexCount > 0
+                        ? $"  |  {drawingArea.OutlineVertexCount} pont · Kattintás: új csúcs · Enter vagy dupla kattintás: kész · Backspace: javítás · Esc: mégse"
+                        : drawingArea.ActualError?.Anchor == DefectAnchor.Photo
+                            ? "  |  Húzás: keret · Kattintások: körvonal · Esc: mégse"
+                            : "  |  Húzza meg a szelvényhez kötött sávot. Esc: mégse.";
             }
         }
 
@@ -601,50 +773,89 @@ namespace PaveMetric
 
         private void ImportPhotos()
         {
-            FolderBrowserDialog folderDialog = new FolderBrowserDialog();
-            if (folderDialog.ShowDialog() == DialogResult.OK)
+            using var folderDialog = new FolderBrowserDialog();
+            if (folderDialog.ShowDialog(this) != DialogResult.OK) return;
+            var incoming = new Project();
+            try { incoming.LoadPhotos(folderDialog.SelectedPath); }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
             {
-                ClearEditHistory();
-                _project.LoadPhotos(folderDialog.SelectedPath);
-                UpdateTitle();
-                UpdateControls();
+                MessageBox.Show(this, ex.Message, "Képmappa megnyitása", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                return;
             }
+            if (incoming.Photos.Count == 0)
+            {
+                MessageBox.Show(this, "A kiválasztott mappában nincs .jpg fotó.", "Képmappa megnyitása",
+                    MessageBoxButtons.OK, MessageBoxIcon.Information);
+                return;
+            }
+            if (!ConfirmLeavingProject()) return;
+            ClearEditHistory();
+            calibrationIssues.Clear();
+            _project = incoming;
+            UpdateControls();
+            ApplyProjectErrorTypes();
+            _errorTypeToolbox.Populate();
+            UpdateTitle();
+            savedProjectStamp = _project.ContentStamp();
         }
 
-        private void SaveProject(string FileName)
+        private bool ConfirmLeavingProject()
         {
-            _project.ProjectPath = Path.GetDirectoryName(FileName);
-            _project.ProjectFileName = FileName;
+            if (savedProjectStamp == null || savedProjectStamp.SequenceEqual(_project.ContentStamp())) return true;
+            var answer = MessageBox.Show(this, "Mentse a projekt módosításait?", "Projektváltás vagy bezárás",
+                MessageBoxButtons.YesNoCancel, MessageBoxIcon.Question);
+            if (answer != DialogResult.Yes) return answer == DialogResult.No;
+            return string.IsNullOrEmpty(_project.ProjectFileName) ? SaveProjectAs() : SaveProject(_project.ProjectFileName);
+        }
 
-            XmlSerializer serializer = new XmlSerializer(typeof(Project));
-            using XmlTextWriter writer = new XmlTextWriter(FileName, Encoding.UTF8);
-            writer.Formatting = Formatting.Indented;
-            serializer.Serialize(writer, _project);
+        private bool SaveProject(string fileName)
+        {
+            try
+            {
+                _project.Save(fileName);
+                savedProjectStamp = _project.ContentStamp();
+                return true;
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or InvalidOperationException)
+            {
+                MessageBox.Show(this, ex.Message, "Projekt mentése", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                return false;
+            }
         }
 
         private void LoadProject()
         {
-            OpenFileDialog dialog = new OpenFileDialog();
+            using var dialog = new OpenFileDialog();
             dialog.Title = "Projekt megnyitása";
             dialog.Multiselect = false;
             dialog.Filter = "PPR Projektek | *.ppr";
 
-            if (dialog.ShowDialog() == DialogResult.OK)
-            {
-                _project = Project.Open(dialog.FileName);
-                ClearEditHistory();
-                UpdateTitle();
-                UpdateControls();
-                EnsureLayersForProjectCodes();
-                _project.EnableUsedErrorTypes();
-                ApplyProjectErrorTypes();
-                _errorTypeToolbox.Populate();
-            }
+            if (dialog.ShowDialog(this) == DialogResult.OK) OpenProjectFile(dialog.FileName);
         }
 
-        private void SaveProjectAs()
+        internal void OpenProjectFile(string fileName)
         {
-            SaveFileDialog dialog = new SaveFileDialog();
+            if (!ConfirmLeavingProject()) return;
+            try { _project = Project.Open(fileName); }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or InvalidOperationException or ArgumentException)
+            {
+                MessageBox.Show(this, ex.GetBaseException().Message, "A projekt nem nyitható meg", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                return;
+            }
+            calibrationIssues.Clear();
+            ClearEditHistory();
+            UpdateTitle();
+            UpdateControls();
+            EnsureLayersForProjectCodes();
+            _project.EnableUsedErrorTypes();
+            ApplyProjectErrorTypes();
+            _errorTypeToolbox.Populate();
+            savedProjectStamp = _project.ContentStamp();
+        }
+
+        private bool SaveProjectAs()
+        {
+            using var dialog = new SaveFileDialog();
             dialog.Title = "Projekt mentése";
             dialog.Filter = "PPR Projektek | *.ppr";
 
@@ -656,11 +867,9 @@ namespace PaveMetric
                 }
             }
 
-            if (dialog.ShowDialog() == DialogResult.OK)
-            {
-                SaveProject(dialog.FileName);
-                UpdateTitle();
-            }
+            if (dialog.ShowDialog(this) != DialogResult.OK || !SaveProject(dialog.FileName)) return false;
+            UpdateTitle();
+            return true;
         }
 
         private void UpdateTitle()
@@ -681,7 +890,7 @@ namespace PaveMetric
             combo_Section.Items.Clear();
             foreach (PavementPhoto myPhoto in _project.Photos)
             {
-                combo_Section.Items.Add(myPhoto.Section.ToString("0+000"));
+                combo_Section.Items.Add(myPhoto.PhotoFileName ?? myPhoto.Section.ToString("G15"));
             }
             if (combo_Section.Items.Count > 0)
                 combo_Section.SelectedIndex = 0; // SelectedIndexChanged loads the bitmap.
@@ -691,12 +900,22 @@ namespace PaveMetric
 
         private void UpdateDrawing()
         {
+            _loadingCalibration = true;
+            try { LoadCurrentDrawing(); }
+            finally { _loadingCalibration = false; }
+        }
+
+        private void LoadCurrentDrawing()
+        {
+            _beforeBoundaryEdit = null;
             string fileName = "";
             drawingArea.CancelActiveEdit();
             drawingArea.Command = 0;
             drawingArea.ActualError = null;
             drawingArea.ClearErrorSelection();
-            SetTopView(false);
+            drawingArea.TopViewEnabled = false;
+            button_ToggleView.Checked = false;
+            button_ToggleView.Text = "Felülnézet";
 
             if (_project.ActualPhoto != null)
             {
@@ -725,32 +944,16 @@ namespace PaveMetric
                 if (drawingArea.RightEdgeCurvePoints.Count < 2)
                     SetCurveFromLine(drawingArea.RightEdgeCurvePoints, _project.ActualPhoto.PerspectiveCorrection.RightEdge, _project.ActualPhoto.PerspectiveCorrection.NearDistance, _project.ActualPhoto.PerspectiveCorrection.FarDistance);
 
-                //if (project.ActualPhoto.PerspectiveCorrection.PavementWidth == 0)
-                //{
-                //    project.ActualPhoto.PerspectiveCorrection.PavementWidth = 6.0;
-                //}
-                textBox_PavementWidth.Text = _project.ActualPhoto.PerspectiveCorrection.PavementWidth.ToString("0.00");
-
-
-                //if (project.ActualPhoto.PerspectiveCorrection.Length == 0)
-                //{
-                //    project.ActualPhoto.PerspectiveCorrection.Length = 10.0;
-                //}
-                textBox_SectionLength.Text = _project.ActualPhoto.PerspectiveCorrection.Length.ToString("0.00");
+                var pc = _project.ActualPhoto.PerspectiveCorrection;
+                var draft = _project.ActualPhoto.Draft;
+                if (draft != null || (pc.Normalized && !pc.HasUsableCoordinates)) pc.Normalized = false;
+                textBox_PavementWidth.Text = draft?.WidthText ?? pc.PavementWidth.ToString("G15");
+                textBox_SectionLength.Text = draft?.LengthText ?? pc.Length.ToString("G15");
                 UpdateDimensionWarnings();
-
-
-                if (_project.ActualPhoto.PerspectiveCorrection.ColCount == 0)
-                {
-                    _project.ActualPhoto.PerspectiveCorrection.ColCount = 24;
-                }
-                numericUpDown_Col.Value = _project.ActualPhoto.PerspectiveCorrection.ColCount;
-
-                if (_project.ActualPhoto.PerspectiveCorrection.RowCount == 0)
-                {
-                    _project.ActualPhoto.PerspectiveCorrection.RowCount = 20;
-                }
-                numericUpDown_Row.Value = _project.ActualPhoto.PerspectiveCorrection.RowCount;
+                pc.ColCount = ClampGrid(pc.ColCount, numericUpDown_Col, 24);
+                pc.RowCount = ClampGrid(pc.RowCount, numericUpDown_Row, 20);
+                numericUpDown_Col.Value = pc.ColCount;
+                numericUpDown_Row.Value = pc.RowCount;
 
                 // a freshly loaded project starts without layer references
                 foreach (ErrorLayerControl myLayer in errorLayerGroup.ErrorLayers)
@@ -772,6 +975,20 @@ namespace PaveMetric
                 else
                 {
                     drawingArea.ClearLines();
+                    if (draft?.Boundaries?.Length == 4 && draft.Boundaries.All(l => l?.P0 != null && l.P1 != null))
+                    {
+                        drawingArea.Lines.Clear();
+                        drawingArea.Lines.AddRange(draft.Boundaries.Select(CopyLine));
+                        drawingArea.LeftEdgeCurvePoints = ClonePoints(draft.Left);
+                        drawingArea.RightEdgeCurvePoints = ClonePoints(draft.Right);
+                    }
+                    else if (pc.HasUsableCoordinates)
+                    {
+                        DrawNet();
+                        drawingArea.Lines.RemoveRange(4, drawingArea.Lines.Count - 4);
+                    }
+                    button_Normalize.BackColor = draft == null ? Theme.Surface : Theme.Warning;
+                    button_Normalize.ToolTipText = "Adja meg a két szelvényhatárt és mindkét burkolatszélt, majd normalizáljon.";
                     button_ToggleView.Enabled = false;
                     button_Normalize.Checked = false;
                 }
@@ -789,9 +1006,22 @@ namespace PaveMetric
                 button_ToggleView.Enabled = false;
             }
 
+            bool hasSection = _project.ActualPhoto != null;
+            button_Half.Enabled = button_Double.Enabled = button_ApplyToAll.Enabled = hasSection;
+            button_SaveProject.Enabled = button_SaveAs.Enabled = hasSection;
+            button_ErrorExport.Enabled = button_DrawErrors.Enabled = button_ImportFrodo.Enabled = toolStripButton1.Enabled = hasSection;
+            button_Previous.Enabled = combo_Section.SelectedIndex > 0;
+            button_Next.Enabled = combo_Section.SelectedIndex + 1 < _project.Photos.Count;
+            bool available = _perspectiveBitmap != null;
+            button_NearDistance.Enabled = button_FarDistance.Enabled = button_LeftEdge.Enabled = button_RightEdge.Enabled = available;
+            button_Normalize.Enabled = available;
+            button_Measure.Enabled = button_ToggleView.Enabled = available && _project.ActualPhoto?.PerspectiveCorrection.Normalized == true;
             UpdateCoordinateStatus();
             drawingArea.RenderNeeded = true;
         }
+
+        private static int ClampGrid(int value, NumericUpDown control, int fallback) =>
+            Math.Clamp(value <= 0 ? fallback : value, Math.Max(1, (int)control.Minimum), (int)control.Maximum);
 
         private string GetPhotoFilePath(PavementPhoto photo)
         {
@@ -815,7 +1045,9 @@ namespace PaveMetric
                 }
             }
 
-            return new Bitmap(fileName);
+            try { return new Bitmap(fileName); }
+            catch (Exception ex) when (ex is IOException or ArgumentException or OutOfMemoryException or UnauthorizedAccessException)
+            { return null; }
         }
 
         /// <summary>
@@ -825,33 +1057,51 @@ namespace PaveMetric
         private void PrefetchNeighborPhotos()
         {
             int nextIndex = combo_Section.SelectedIndex + 1;
-            if (nextIndex <= 0 || nextIndex >= _project.Photos.Count)
-                return;
-
-            string fileName = GetPhotoFilePath(_project.Photos[nextIndex]);
+            string requested = nextIndex > 0 && nextIndex < _project.Photos.Count
+                ? GetPhotoFilePath(_project.Photos[nextIndex]) : null;
             lock (_prefetchSync)
             {
-                if (_prefetchFileName == fileName)
-                    return;
+                _requestedPrefetch = requested;
+                if (_prefetchRunning || requested == null || requested == _prefetchFileName) return;
+                _prefetchRunning = true;
             }
+            Task.Run(PrefetchLatest);
+        }
 
-            Task.Run(() =>
+        private void PrefetchLatest()
+        {
+            while (true)
             {
-                try
+                string fileName;
+                lock (_prefetchSync)
                 {
-                    Bitmap bitmap = new Bitmap(fileName);
-                    lock (_prefetchSync)
+                    fileName = _requestedPrefetch;
+                    if (fileName == null || fileName == _prefetchFileName)
                     {
-                        _prefetchBitmap?.Dispose();
-                        _prefetchBitmap = bitmap;
-                        _prefetchFileName = fileName;
+                        _prefetchRunning = false;
+                        return;
                     }
                 }
-                catch
+                Bitmap bitmap = null;
+                try { bitmap = new Bitmap(fileName); }
+                catch (Exception ex) when (ex is IOException or ArgumentException or OutOfMemoryException or UnauthorizedAccessException)
                 {
-                    // Prefetch is best-effort; a failed load falls back to the synchronous path.
+                    // The foreground loader will show the missing or unreadable photo.
                 }
-            });
+                lock (_prefetchSync)
+                {
+                    if (_requestedPrefetch != fileName)
+                    {
+                        bitmap?.Dispose();
+                        continue;
+                    }
+                    _prefetchBitmap?.Dispose();
+                    _prefetchBitmap = bitmap;
+                    _prefetchFileName = bitmap == null ? null : fileName;
+                    _prefetchRunning = false;
+                    return;
+                }
+            }
         }
 
         private void button_ImportPhotos_Click(object sender, EventArgs e)
@@ -896,8 +1146,12 @@ namespace PaveMetric
             drawingArea.Command = 4;
         }
 
+        private bool CanCalibrateWidth => _perspectiveBitmap != null && !drawingArea.TopViewEnabled
+            && _project.ActualPhoto?.PerspectiveCorrection.Normalized == true;
+
         private void button_Measure_Click(object sender, EventArgs e)
         {
+            measurementsMenu.HideDropDown();
             if (_project.ActualPhoto?.PerspectiveCorrection.Normalized != true)
             {
                 MessageBox.Show(this, "A szélesség beállítása előtt normalizálja a képet.",
@@ -913,6 +1167,8 @@ namespace PaveMetric
             }
             drawingArea.Command = 5;
             drawingArea.MeasureAction = CalcMeasureLength;
+            drawingArea.Focus();
+            UpdateCoordinateStatus();
         }
 
         /// <summary>
@@ -1002,12 +1258,45 @@ namespace PaveMetric
             return false;
         }
 
+        private CalibrationIssue CheckBoundaries()
+        {
+            RoadBoundary[] sides = { RoadBoundary.Far, RoadBoundary.Near, RoadBoundary.Left, RoadBoundary.Right };
+            for (int i = 0; i < sides.Length; i++)
+            {
+                if (i >= drawingArea.Lines.Count || !IsUsableLine(drawingArea.Lines[i]))
+                    return new($"A normalizáláshoz jelölje ki: {BoundaryProbe.NameOf(sides[i])}.", sides[i]);
+            }
+            var far = drawingArea.Lines[0];
+            var near = drawingArea.Lines[1];
+            if (near.P0.Y + near.P1.Y <= far.P0.Y + far.P1.Y)
+                return new("A közeli határnak a fotón a távoli határ alatt kell lennie. Ellenőrizze a két kijelölést.", RoadBoundary.Near, RoadBoundary.Far);
+            return null;
+        }
+
         bool Normalize()
         {
-            if (_project.ActualPhoto == null)
+            if (_project.ActualPhoto == null || drawingArea.TopViewEnabled)
                 return false;
+            if (drawingArea.HasPendingEdge)
+            {
+                pendingEdgeWarning = true;
+                label_Coords.Text = "Az útszél kijelölése folyamatban van. Kattintson a második pontra, vagy nyomjon Esc-et.";
+                RefreshPhotoNotice();
+                button_Normalize.Checked = _project.ActualPhoto.PerspectiveCorrection.Normalized;
+                return false;
+            }
             if (!ValidateNormalizeInputs(out var length, out var width))
+            {
+                ShowCalibrationIssue(new("Adjon meg pozitív szakaszhosszt és burkolatszélességet méterben, majd normalizáljon."));
                 return false;
+            }
+            var problem = CheckBoundaries();
+            if (problem != null)
+            {
+                ShowCalibrationIssue(problem);
+                button_Normalize.Checked = _project.ActualPhoto.PerspectiveCorrection.Normalized;
+                return false;
+            }
             Action restoreBefore = CaptureNormalizationState();
             var previous = _project.ActualPhoto.PerspectiveCorrection;
             var replacement = new PerspectiveCorrection { RowCount = previous.RowCount, ColCount = previous.ColCount };
@@ -1022,6 +1311,14 @@ namespace PaveMetric
                 drawingArea.LeftEdgeCurvePoints, drawingArea.RightEdgeCurvePoints,
                 drawingArea.Lines[1], drawingArea.Lines[0]);
 
+            if (drawingArea.LeftEdgeCurvePoints.Count >= 2 && drawingArea.RightEdgeCurvePoints.Count >= 2
+                && (drawingArea.LeftEdgeCurvePoints[0].X >= drawingArea.RightEdgeCurvePoints[0].X
+                    || drawingArea.LeftEdgeCurvePoints[^1].X >= drawingArea.RightEdgeCurvePoints[^1].X))
+            {
+                restoreBefore();
+                ShowCalibrationIssue(new("A bal és jobb útszél felcserélődött vagy keresztezi egymást.", RoadBoundary.Left, RoadBoundary.Right));
+                return false;
+            }
             if (HasCurvedEdges())
             {
                 replacement.NormalizeCurved(
@@ -1049,12 +1346,14 @@ namespace PaveMetric
             if (!_project.ActualPhoto.TryReplaceCorrection(replacement, out string reason))
             {
                 restoreBefore();
-                MessageBox.Show(this, reason, "Normalizálás", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                ShowCalibrationIssue(new(reason));
                 return false;
             }
             DisposeTopViewBitmap();
 
+            calibrationIssues.Remove(_project.ActualPhoto);
             ClearPerspectiveDirty();
+            button_Measure.Enabled = button_ToggleView.Enabled = true;
             UpdateRoadModelWarning();
             DrawNet();
 
@@ -1068,32 +1367,43 @@ namespace PaveMetric
             PavementPhoto photo = _project.ActualPhoto;
             PerspectiveCorrection correction = photo.PerspectiveCorrection;
             bool normalized = correction.Normalized;
+            double previousLength = correction.Length, previousWidth = correction.PavementWidth;
+            var assessment = photo.Assessment;
+            var draft = photo.Draft;
             var errors = photo.Errors.Select(error => (Error: error, Bounds: error.Clone())).ToArray();
             var left = ClonePoints(drawingArea.LeftEdgeCurvePoints);
             var right = ClonePoints(drawingArea.RightEdgeCurvePoints);
-            Line CopyLine(Line line) => CreateLine(new Pos(line.P0.X, line.P0.Y),
-                new Pos(line.P1.X, line.P1.Y), line.LineColor, line.LineWidth);
             var lines = drawingArea.Lines.Select(CopyLine).ToArray();
             string lengthText = textBox_SectionLength.Text, widthText = textBox_PavementWidth.Text;
             Color buttonColor = button_Normalize.BackColor;
             string tooltip = button_Normalize.ToolTipText;
+            calibrationIssues.TryGetValue(photo, out var issue);
             return () =>
             {
                 if (drawingArea.TopViewEnabled) SetTopView(false);
                 DisposeTopViewBitmap();
                 photo.PerspectiveCorrection = correction;
+                correction.Length = previousLength; correction.PavementWidth = previousWidth;
                 correction.Normalized = normalized;
+                photo.Assessment = assessment;
+                photo.Draft = draft;
                 foreach (var item in errors) item.Error.CopyBoundsFrom(item.Bounds);
                 RestorePoints(drawingArea.LeftEdgeCurvePoints, left);
                 RestorePoints(drawingArea.RightEdgeCurvePoints, right);
                 drawingArea.Lines.Clear();
                 drawingArea.Lines.AddRange(lines.Select(CopyLine));
-                textBox_SectionLength.Text = lengthText;
-                textBox_PavementWidth.Text = widthText;
+                _loadingCalibration = true;
+                try
+                {
+                    textBox_SectionLength.Text = lengthText;
+                    textBox_PavementWidth.Text = widthText;
+                }
+                finally { _loadingCalibration = false; }
                 button_Normalize.Checked = correction.Normalized;
                 button_Normalize.BackColor = buttonColor;
                 button_Normalize.ToolTipText = tooltip;
-                button_ToggleView.Enabled = correction.Normalized;
+                if (issue == null) calibrationIssues.Remove(photo); else calibrationIssues[photo] = issue;
+                button_Measure.Enabled = button_ToggleView.Enabled = correction.Normalized;
                 UpdateCoordinateStatus();
                 drawingArea.ClearErrorSelection();
                 drawingArea.RenderNeeded = true;
@@ -1102,7 +1412,7 @@ namespace PaveMetric
 
         private void UpdateRoadModelWarning()
         {
-            button_Normalize.ToolTipText = string.Empty;
+            button_Normalize.ToolTipText = "A háló normalizálva van. Kattintson a határok módosításához.";
             var correction = _project.ActualPhoto?.PerspectiveCorrection;
             if (correction?.Normalized != true || !HasCurvedEdges()) return;
             if (correction.RoadModelVersion == 0)
@@ -1122,7 +1432,7 @@ namespace PaveMetric
         private static List<Pos> ClonePoints(List<Pos> points)
         {
             List<Pos> result = new List<Pos>();
-            if (points == null)
+            if (points == null || points.Any(p => p == null || !double.IsFinite(p.X) || !double.IsFinite(p.Y)))
                 return result;
 
             foreach (Pos point in points)
@@ -1159,8 +1469,22 @@ namespace PaveMetric
             {
                 if (points == null || points.Count < 2)
                     continue;
-                MoveEndpointOntoLine(points[0], points[1], nearBoundary);
-                MoveEndpointOntoLine(points[points.Count - 1], points[points.Count - 2], farBoundary);
+                if (points.Count == 2)
+                {
+                    if (IsUsableLine(nearBoundary) && IsUsableLine(farBoundary))
+                    {
+                        var edge = new Line { P0 = points[0], P1 = points[1] };
+                        if (PerspectiveCorrection.TryGetLineIntersection(nearBoundary, edge, out var a)
+                            && PerspectiveCorrection.TryGetLineIntersection(farBoundary, edge, out var b))
+                        {
+                            points[0] = a;
+                            points[1] = b;
+                        }
+                    }
+                    continue;
+                }
+                if (IsUsableLine(nearBoundary)) MoveEndpointOntoLine(points[0], points[1], nearBoundary);
+                if (IsUsableLine(farBoundary)) MoveEndpointOntoLine(points[^1], points[^2], farBoundary);
             }
         }
 
@@ -1198,7 +1522,7 @@ namespace PaveMetric
 
         private static bool IsUsableLine(Line line)
         {
-            if (line == null)
+            if (line?.P0 == null || line.P1 == null)
                 return false;
 
             double dx = line.P1.X - line.P0.X;
@@ -1208,6 +1532,11 @@ namespace PaveMetric
 
         private void button_Normalize_Click(object sender, EventArgs e)
         {
+            if (drawingArea.HasPendingEdge)
+            {
+                Normalize();
+                return;
+            }
             if (_project.ActualPhoto?.PerspectiveCorrection.Normalized == true)
             {
                 if (drawingArea.TopViewEnabled) SetTopView(false);
@@ -1230,11 +1559,19 @@ namespace PaveMetric
 
         private void SetTopView(bool enabled)
         {
-            if (enabled && (_project.ActualPhoto == null || !_project.ActualPhoto.PerspectiveCorrection.Normalized))
+            if (enabled && (_perspectiveBitmap == null || _project.ActualPhoto?.PerspectiveCorrection.Normalized != true))
                 enabled = false;
 
             if (enabled && _topViewBitmap == null)
-                _topViewBitmap = _project.ActualPhoto.PerspectiveCorrection.CreateTopView(_perspectiveBitmap);
+            {
+                try { _topViewBitmap = _project.ActualPhoto.PerspectiveCorrection.CreateTopView(_perspectiveBitmap); }
+                catch (Exception ex) when (ex is OutOfMemoryException or ArgumentException or System.Runtime.InteropServices.ExternalException)
+                {
+                    label_Coords.Text = "A felülnézeti kép nem állítható elő. Ellenőrizze a méreteket.";
+                    button_ToggleView.Checked = false;
+                    return;
+                }
+            }
 
             if (enabled && _topViewBitmap == null)
             {
@@ -1268,7 +1605,7 @@ namespace PaveMetric
             button_RightEdge.Enabled = !enabled;
             // Normalization can also be switched off directly from the top view.
             button_Normalize.Enabled = true;
-            button_Measure.Enabled = !enabled;
+            button_Measure.Enabled = !enabled && _project.ActualPhoto?.PerspectiveCorrection.Normalized == true;
 
             if (enabled)
                 DrawTopViewNet();
@@ -1287,6 +1624,7 @@ namespace PaveMetric
             _perspectiveBitmap?.Dispose();
             lock (_prefetchSync)
             {
+                _requestedPrefetch = null;
                 _prefetchBitmap?.Dispose();
                 _prefetchBitmap = null;
             }
@@ -1318,7 +1656,8 @@ namespace PaveMetric
         {
             // Undo history is per photo: curve-edit operations reference the point lists of
             // the section they were recorded on, which are replaced on section change.
-            ClearEditHistory();
+            KeepProjectOperations(_undoStack);
+            KeepProjectOperations(_redoStack);
             _project.MoveToPhotoAt(combo_Section.SelectedIndex);
             UpdateDrawing();
         }
@@ -1355,11 +1694,13 @@ namespace PaveMetric
             }
             if (textBox_PavementWidth.ContainsFocus || textBox_SectionLength.ContainsFocus
                 || textBox_MeasureBase.TextBox.ContainsFocus || numericUpDown_Row.ContainsFocus
-                || numericUpDown_Col.ContainsFocus || combo_Section.ComboBox.ContainsFocus)
+                || numericUpDown_Col.ContainsFocus)
                 return;
             if (e.Control && e.KeyCode == Keys.Z)
             {
-                if (e.Shift)
+                if (drawingArea.OutlineVertexCount > 0 && !e.Shift)
+                    drawingArea.RemoveOutlineVertex();
+                else if (e.Shift)
                     Redo();
                 else
                     Undo();
@@ -1375,12 +1716,22 @@ namespace PaveMetric
                 return;
             }
 
-            if (e.Modifiers != Keys.None) return;
+            if (e.Modifiers != Keys.None || anchorPicker.ContainsFocus || combo_Section.ComboBox.ContainsFocus) return;
+            if (e.KeyCode == Keys.Space && (errorLayerGroup.ContainsFocus || ActiveControl is ButtonBase)) return;
             switch (e.KeyCode)
             {
+                case Keys.Enter when drawingArea.OutlineVertexCount > 0:
+                    drawingArea.FinishOutline();
+                    e.SuppressKeyPress = true;
+                    break;
+                case Keys.Back when drawingArea.OutlineVertexCount > 0:
+                    drawingArea.RemoveOutlineVertex();
+                    e.SuppressKeyPress = true;
+                    break;
                 case Keys.Escape:
                     drawingArea.CancelActiveEdit();
                     drawingArea.Command = 0;
+                    UpdateCoordinateStatus();
                     break;
                 case Keys.Delete: DeleteSelectedError(); break;
                 case Keys.PageDown:
@@ -1390,7 +1741,7 @@ namespace PaveMetric
                 case Keys.J: button_RightEdge.PerformClick(); break;
                 case Keys.T: button_FarDistance.PerformClick(); break;
                 case Keys.K: button_NearDistance.PerformClick(); break;
-                case Keys.M: button_Measure.PerformClick(); break;
+                case Keys.M when CanCalibrateWidth: button_Measure_Click(this, EventArgs.Empty); break;
                 default: return;
             }
             e.SuppressKeyPress = true;
@@ -1433,36 +1784,28 @@ namespace PaveMetric
             Action<PerspectiveCorrection, double> set)
         {
             UpdateDimensionWarnings();
-            PavementPhoto photo = _project.ActualPhoto;
-            if (photo == null || !TryParseDouble(box.Text, out double value) || value <= 0)
-                return;
-
-            PerspectiveCorrection correction = photo.PerspectiveCorrection;
-            // the box shows two decimals; that rounding is not a change
-            if (Math.Abs(get(correction) - value) < 0.005)
-                return;
-
-            if (photo.Errors.Count > 0 && correction.HasUsableCoordinates)
+            if (_loadingCalibration) return;
+            var photo = _project.ActualPhoto;
+            if (photo == null) return;
+            var pc = photo.PerspectiveCorrection;
+            bool valid = TryParseDouble(box.Text, out double value) && value > 0;
+            if (valid && get(pc) == value && photo.Draft == null) return;
+            if (pc.HasUsableCoordinates)
             {
-                if (correction.Normalized)
-                {
-                    MarkPerspectiveDirty();
-                    button_Normalize.ToolTipText = "A méretek módosultak — normalizáljon újra; " +
-                        "a rögzített hibák az új rendszerbe kerülnek.";
-                }
-                return;
+                if (pc.Normalized) MarkPerspectiveDirty();
+                else SaveCalibrationDraft();
             }
-
-            if (drawingArea.TopViewEnabled) SetTopView(false);
-            DisposeTopViewBitmap();
-            if (drawingArea.Probe != null) drawingArea.Command = 0;
-            set(correction, value);
-            UpdateNet();
+            else
+            {
+                if (valid) set(pc, value);
+                SaveCalibrationDraft();
+            }
+            drawingArea.RenderNeeded = true;
         }
 
         private void numericUpDown_Col_ValueChanged(object sender, EventArgs e)
         {
-            if (_project.ActualPhoto != null)
+            if (!_loadingCalibration && _project.ActualPhoto != null)
             {
                 int tempValue = _project.ActualPhoto.PerspectiveCorrection.ColCount;
 
@@ -1476,7 +1819,7 @@ namespace PaveMetric
 
         private void numericUpDown_Row_ValueChanged(object sender, EventArgs e)
         {
-            if (_project.ActualPhoto != null)
+            if (!_loadingCalibration && _project.ActualPhoto != null)
             {
                 int tempValue = _project.ActualPhoto.PerspectiveCorrection.RowCount;
 
@@ -1486,62 +1829,6 @@ namespace PaveMetric
                     UpdateNet();
                 }
             }
-        }
-
-        private void button_ApplyToAll_Click(object sender, EventArgs e)
-        {
-            if (!ValidateNormalizeInputs(out double length, out double width))
-                return;
-
-            var skipped = new List<string>();
-            PerspectiveCorrection activeBefore = _project.ActualPhoto?.PerspectiveCorrection;
-            bool anyReplaced = false;
-            foreach (PavementPhoto myPhoto in _project.Photos)
-            {
-                PerspectiveCorrection correction = myPhoto.PerspectiveCorrection;
-                bool changed = Math.Abs(correction.Length - length) >= 0.005
-                    || Math.Abs(correction.PavementWidth - width) >= 0.005;
-
-                if (changed && myPhoto.Errors.Count > 0 && correction.HasUsableCoordinates)
-                {
-                    // rebuild from the same edges and reproject the errors, as Normalize does
-                    if (!correction.Normalized
-                        || !myPhoto.TryReplaceCorrection(correction.WithDimensions(length, width), out _))
-                    {
-                        skipped.Add(myPhoto.Section.ToString("0.00"));
-                        continue;
-                    }
-                    anyReplaced = true;
-                }
-                else if (changed)
-                {
-                    correction.Length = length;
-                    correction.PavementWidth = width;
-                }
-
-                myPhoto.PerspectiveCorrection.ColCount = (int)numericUpDown_Col.Value;
-                myPhoto.PerspectiveCorrection.RowCount = (int)numericUpDown_Row.Value;
-            }
-
-            // undo snapshots refer to the replaced corrections
-            if (anyReplaced)
-                ClearEditHistory();
-            if (_project.ActualPhoto != null && _project.ActualPhoto.PerspectiveCorrection != activeBefore)
-            {
-                DisposeTopViewBitmap();
-                UpdateDrawing();
-            }
-            else if (_project.ActualPhoto != null)
-            {
-                UpdateNet();
-            }
-
-            if (skipped.Count > 0)
-                MessageBox.Show(this,
-                    "Ezeknél a szelvényeknél a méretek nem módosultak, mert a rögzített hibák nem " +
-                    "vetíthetők át (nincs normalizálva, vagy a hiba az új tartományon kívülre esne): " +
-                    string.Join(", ", skipped) + ". Ezeket egyenként normalizálja.",
-                    "Alkalmazás mindegyikre", MessageBoxButtons.OK, MessageBoxIcon.Warning);
         }
 
         /// <summary>
@@ -1575,7 +1862,8 @@ namespace PaveMetric
             if (!ConfirmExportWithMissingDimensions()) return;
             using var dialog = new SaveFileDialog
             {
-                Title = title, FileName = name, Filter = "Szövegfájlok (*.txt)|*.txt", DefaultExt = "txt"
+                Title = $"{title} · Lezárt szelvények: {_project.Photos.Count(p => p.Assessment == AssessmentState.Closed)}/{_project.Photos.Count}",
+                FileName = name, Filter = "Szövegfájlok (*.txt)|*.txt", DefaultExt = "txt"
             };
             if (Directory.Exists(_project.ProjectPath)) dialog.InitialDirectory = _project.ProjectPath;
             if (dialog.ShowDialog(this) != DialogResult.OK) return;
@@ -1592,14 +1880,24 @@ namespace PaveMetric
 
         private void button_ImportFrodo_Click(object sender, EventArgs e)
         {
-            OpenFileDialog dialog = new OpenFileDialog();
+            using var dialog = new OpenFileDialog();
             dialog.Title = "FRODO log fájl importálása";
             dialog.Multiselect = false;
             dialog.Filter = "FRODO Log File | *.log";
 
-            if (dialog.ShowDialog() == DialogResult.OK)
+            if (dialog.ShowDialog(this) != DialogResult.OK) return;
+            try
             {
                 _project.ImportFRODO(dialog.FileName);
+                EnsureLayersForProjectCodes();
+                _project.EnableUsedErrorTypes();
+                ApplyProjectErrorTypes();
+                drawingArea.RenderNeeded = true;
+                UpdateCoordinateStatus();
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or InvalidDataException)
+            {
+                MessageBox.Show(this, ex.Message, dialog.Title, MessageBoxButtons.OK, MessageBoxIcon.Warning);
             }
         }
 
@@ -1615,34 +1913,48 @@ namespace PaveMetric
 
         private void ScaleSection(double scale)
         {
-            if (_project.ActualPhoto == null)
-                return;
-
-            _project.ActualPhoto.PerspectiveCorrection.PavementWidth *= scale;
-            _project.ActualPhoto.PerspectiveCorrection.Length *= scale;
-            ScaleLength(scale);
-            ScaleWidth(scale);
-            UpdateDrawing();
-        }
-
-        void ScaleWidth(double scale)
-        {
-            foreach (var error in _project.ActualPhoto.Errors)
+            var photo = _project.ActualPhoto;
+            if (photo == null || !ValidateNormalizeInputs(out double length, out double width)) return;
+            length *= scale;
+            width *= scale;
+            if (!PerspectiveCorrection.ValidDimensions(length, width)) return;
+            if (drawingArea.TopViewEnabled) SetTopView(false);
+            var before = CaptureNormalizationState();
+            var pc = photo.PerspectiveCorrection;
+            if (pc.Normalized)
             {
-                error.Left *= scale;
-                error.Right *= scale;
+                if (!photo.TryReplaceCorrection(pc.WithDimensions(length, width), out string reason))
+                {
+                    label_Coords.Text = reason;
+                    return;
+                }
+                DisposeTopViewBitmap();
+                DrawNet();
             }
-            drawingArea.RenderNeeded = true;
-        }
-
-        void ScaleLength(double scale)
-        {
-            foreach (var error in _project.ActualPhoto.Errors)
+            else if (!pc.HasUsableCoordinates)
             {
-                error.StartSection = _project.ActualPhoto.Section + scale * (error.StartSection - _project.ActualPhoto.Section);
-                error.EndSection = _project.ActualPhoto.Section + scale * (error.EndSection - _project.ActualPhoto.Section);
+                // Imported road rectangles have no source calibration to reproject.
+                pc.Length = length;
+                pc.PavementWidth = width;
+                foreach (var error in photo.Errors.Where(e => e.Anchor == DefectAnchor.Photo))
+                {
+                    error.Left *= scale; error.Right *= scale;
+                    error.StartSection = photo.Section + scale * (error.StartSection - photo.Section);
+                    error.EndSection = photo.Section + scale * (error.EndSection - photo.Section);
+                }
+                photo.ReopenAfterGeometryChange();
             }
-            drawingArea.RenderNeeded = true;
+            _loadingCalibration = true;
+            try
+            {
+                textBox_PavementWidth.Text = width.ToString("G15");
+                textBox_SectionLength.Text = length.ToString("G15");
+            }
+            finally { _loadingCalibration = false; }
+            if (!pc.Normalized) SaveCalibrationDraft();
+            UpdateCoordinateStatus();
+            UpdateRoadModelWarning();
+            RecordOperation(before, CaptureNormalizationState());
         }
 
         private void button_PhotoRename_Click(object sender, EventArgs e)
@@ -1653,7 +1965,10 @@ namespace PaveMetric
 
         private void button_DrawErrors_Click(object sender, EventArgs e)
         {
-            _project.RenderErrorsToBitmap();
+            try { _project.RenderErrorsToBitmap(); }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException or OutOfMemoryException
+                or System.Runtime.InteropServices.ExternalException)
+            { MessageBox.Show(this, ex.Message, "Jelölt képek exportja", MessageBoxButtons.OK, MessageBoxIcon.Warning); }
         }
 
         private void toolStripButton1_Click(object sender, EventArgs e)
@@ -1674,7 +1989,7 @@ namespace PaveMetric
 
             photo.Errors.RemoveAt(index);
             drawingArea.ClearErrorSelection();
-            RecordOperation(
+            RecordDefectOperation(
                 () => photo.Errors.Insert(Math.Min(index, photo.Errors.Count), error),
                 () => photo.Errors.Remove(error));
         }
@@ -1684,6 +1999,13 @@ namespace PaveMetric
             _undoStack.Push(new EditOperation(undo, redo));
             _redoStack.Clear();
             drawingArea.RenderNeeded = true;
+        }
+
+        private static void KeepProjectOperations(Stack<EditOperation> history)
+        {
+            var applicable = history.TakeWhile(op => op.AcrossSections).Reverse().ToArray();
+            history.Clear();
+            foreach (var operation in applicable) history.Push(operation);
         }
 
         private void ClearEditHistory()
@@ -1700,7 +2022,9 @@ namespace PaveMetric
                 return;
 
             EditOperation operation = _undoStack.Pop();
+            deletionResult = null;
             operation.Undo();
+            UpdateCoordinateStatus();
             _redoStack.Push(operation);
             drawingArea.ClearErrorSelection();
             drawingArea.RenderNeeded = true;
@@ -1713,7 +2037,9 @@ namespace PaveMetric
                 return;
 
             EditOperation operation = _redoStack.Pop();
+            deletionResult = null;
             operation.Redo();
+            UpdateCoordinateStatus();
             _undoStack.Push(operation);
             drawingArea.ClearErrorSelection();
             drawingArea.RenderNeeded = true;
@@ -1737,6 +2063,7 @@ namespace PaveMetric
         {
             public Action Undo { get; }
             public Action Redo { get; }
+            public bool AcrossSections { get; init; }
 
             public EditOperation(Action undo, Action redo)
             {

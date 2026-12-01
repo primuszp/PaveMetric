@@ -48,6 +48,7 @@ namespace PaveMetric
             set { _roadModelVersion = value; InvalidateCurvedGeometry(); }
         }
         [XmlIgnore] public bool UsesMetricRoadPlane => HasCurvedGeometry() && GetCurvedGeometry()?.HasMetricPlane == true;
+        internal bool UsesApproximateRoadDistances => HasCurvedGeometry() && !UsesMetricRoadPlane;
         [XmlIgnore] public bool HasUsableCoordinates => HasValidGeometry();
 
         /// <summary>Area of a preserved photo boundary in the current physical plane.</summary>
@@ -158,7 +159,7 @@ namespace PaveMetric
 
         public Line[] GetNet()
         {
-            return GetNet(RowCount, ColCount);
+            return GetNet(Math.Clamp(RowCount, 0, 100), Math.Clamp(ColCount, 0, 100));
         }
 
         public Line[] GetNet(int nRows, int nCols)
@@ -350,7 +351,8 @@ namespace PaveMetric
             RightEdgePoints = nearLine == null || farLine == null
                 ? ClonePoints(rightEdgePoints)
                 : TrimEdgeByBoundaries(GetSmoothEdgePoints(rightEdgePoints), nearLine, farLine);
-            if (!HasValidEdgePoints(LeftEdgePoints) || !HasValidEdgePoints(RightEdgePoints))
+            if (!HasValidEdgePoints(LeftEdgePoints) || !HasValidEdgePoints(RightEdgePoints)
+                || !HasSimpleOutline(LeftEdgePoints, RightEdgePoints))
                 return;
 
             LeftEdge.P0 = ClonePoint(LeftEdgePoints[0]);
@@ -368,6 +370,38 @@ namespace PaveMetric
             TopViewNearRealY = 0.0;
             TopViewFarRealY = Length;
             Normalized = HasValidGeometry();
+        }
+
+        // A self-crossing road outline has no unambiguous inside or inverse mapping.
+        private static bool HasSimpleOutline(List<Pos> left, List<Pos> right)
+        {
+            var ring = new List<Pos>(left.Count + right.Count);
+            ring.AddRange(left);
+            for (int i = right.Count - 1; i >= 0; i--) ring.Add(right[i]);
+            return IsSimpleRing(ring);
+        }
+
+        internal static bool IsSimpleRing(IReadOnlyList<Pos> ring)
+        {
+            if (ring.Count < 3) return false;
+            static double Turn(Pos a, Pos b, Pos c) =>
+                (b.X - a.X) * (c.Y - a.Y) - (b.Y - a.Y) * (c.X - a.X);
+            static bool Overlap(double a, double b, double c, double d) =>
+                Math.Max(Math.Min(a, b), Math.Min(c, d)) <= Math.Min(Math.Max(a, b), Math.Max(c, d));
+            for (int i = 0; i < ring.Count; i++)
+            {
+                Pos a = ring[i], b = ring[(i + 1) % ring.Count];
+                if (a.X == b.X && a.Y == b.Y) return false;
+                for (int j = i + 2; j < ring.Count; j++)
+                {
+                    if (i == 0 && j == ring.Count - 1) continue;
+                    Pos c = ring[j], d = ring[(j + 1) % ring.Count];
+                    if (Overlap(a.X, b.X, c.X, d.X) && Overlap(a.Y, b.Y, c.Y, d.Y)
+                        && Turn(a, b, c) * Turn(a, b, d) <= 0 && Turn(c, d, a) * Turn(c, d, b) <= 0)
+                        return false;
+                }
+            }
+            return true;
         }
 
         private static List<Pos> ClonePoints(List<Pos> points)
@@ -686,10 +720,14 @@ namespace PaveMetric
         internal static bool ValidDimensions(double length, double width) =>
             double.IsFinite(length) && double.IsFinite(width) && length > 0 && width > 0;
 
+        private static bool IsFinite(Pos point) => double.IsFinite(point.X) && double.IsFinite(point.Y);
+
         private bool HasValidGeometry()
         {
             bool hasBaseGeometry = ValidDimensions(Length, PavementWidth)
                 && LeftEdge?.P0 != null && LeftEdge.P1 != null && RightEdge?.P0 != null && RightEdge.P1 != null
+                && double.IsFinite(NearDistance) && double.IsFinite(FarDistance)
+                && IsFinite(LeftEdge.P0) && IsFinite(LeftEdge.P1) && IsFinite(RightEdge.P0) && IsFinite(RightEdge.P1)
                 && Math.Abs(NearDistance - FarDistance) > 1e-9
                 && Math.Abs(RightEdge.P0.X - LeftEdge.P0.X) > 1e-9
                 && Math.Abs(RightEdge.P1.X - LeftEdge.P1.X) > 1e-9;
@@ -700,10 +738,8 @@ namespace PaveMetric
             if (!HasCurvedGeometry())
                 return true;
 
-            return HasValidEdgePoints(LeftEdgePoints)
-                && HasValidEdgePoints(RightEdgePoints)
-                && GetCurveWidth(0.0) > 1e-9
-                && GetCurveWidth(1.0) > 1e-9;
+            var geometry = GetCurvedGeometry();
+            return geometry != null && GetCurveWidth(geometry, 0) > 1e-9 && GetCurveWidth(geometry, geometry.Count - 1) > 1e-9;
         }
 
         private bool HasCurvedGeometry()
@@ -760,13 +796,9 @@ namespace PaveMetric
             return new Pos(PavementWidth * lateral, geometry.GetRealYAt(index));
         }
 
-        private double GetCurveWidth(double station)
+        private static double GetCurveWidth(CurvedGeometry geometry, int index)
         {
-            CurvedGeometry geometry = GetCurvedGeometry();
-            if (geometry == null)
-                return 0.0;
-
-            geometry.GetCrossSectionAt(station * (geometry.Count - 1), out Pos left, out Pos right);
+            geometry.GetCrossSectionAt(index, out Pos left, out Pos right);
             double dx = right.X - left.X;
             double dy = right.Y - left.Y;
             return Math.Sqrt(dx * dx + dy * dy);
@@ -779,13 +811,10 @@ namespace PaveMetric
 
         private CurvedGeometry GetCurvedGeometry()
         {
-            if (!HasCurvedGeometry() || !HasValidEdgePoints(LeftEdgePoints) || !HasValidEdgePoints(RightEdgePoints)
-                || !ValidDimensions(Length, PavementWidth))
-                return null;
-
-            if (_curvedGeometry == null || _curvedGeometry.IsStale(LeftEdgePoints, RightEdgePoints, PavementWidth, Length))
-                _curvedGeometry = CurvedGeometry.Build(LeftEdgePoints, RightEdgePoints, PavementWidth, Length, RoadModelVersion);
-
+            if (!HasCurvedGeometry() || !ValidDimensions(Length, PavementWidth)) return null;
+            if (_curvedGeometry?.MatchesEdges(LeftEdgePoints, RightEdgePoints) == true) return _curvedGeometry;
+            if (!HasValidEdgePoints(LeftEdgePoints) || !HasValidEdgePoints(RightEdgePoints)) return null;
+            _curvedGeometry = CurvedGeometry.Build(LeftEdgePoints, RightEdgePoints, PavementWidth, Length, RoadModelVersion);
             return _curvedGeometry;
         }
 
@@ -815,6 +844,22 @@ namespace PaveMetric
             return start + (end - start) * amount;
         }
 
+        private bool TryGetRasterSize(Bitmap source, double length, int pixelsPerMeter, out int width, out int height)
+        {
+            width = height = 0;
+            if (source == null || !ValidDimensions(length, PavementWidth)) return false;
+            double density = pixelsPerMeter > 0 ? pixelsPerMeter :
+                Math.Max(1, Math.Ceiling(Math.Sqrt((double)source.Width * source.Height / (PavementWidth * length))));
+            // Limit both long, narrow rasters and total bitmap memory before converting to integers.
+            density = Math.Min(density, 16384d / Math.Max(length, PavementWidth));
+            density = Math.Min(density, Math.Sqrt(32000000d / length / PavementWidth));
+            double w = Math.Round(PavementWidth * density), h = Math.Round(length * density);
+            if (!(w >= 2 && h >= 2 && w <= 16384 && h <= 16384)) return false;
+            width = (int)w;
+            height = (int)h;
+            return true;
+        }
+
         public Bitmap CreateTopView(Bitmap source, int pixelsPerMeter = 0, bool sharpen = true)
         {
             if (HasCurvedGeometry())
@@ -824,15 +869,7 @@ namespace PaveMetric
                 return null;
 
             double visibleLength = TopViewFarRealY - TopViewNearRealY;
-            if (pixelsPerMeter <= 0)
-            {
-                double sourcePixelCount = (double)source.Width * source.Height;
-                pixelsPerMeter = Math.Max(1, (int)Math.Ceiling(
-                    Math.Sqrt(sourcePixelCount / (PavementWidth * visibleLength))));
-            }
-
-            int width = Math.Max(1, (int)Math.Round(PavementWidth * pixelsPerMeter));
-            int height = Math.Max(1, (int)Math.Round(visibleLength * pixelsPerMeter));
+            if (!TryGetRasterSize(source, visibleLength, pixelsPerMeter, out int width, out int height)) return null;
             double[] topViewToScreen = CreateUnitSquareToScreenHomography(screenCorners);
             if (topViewToScreen == null)
                 return null;
@@ -893,15 +930,7 @@ namespace PaveMetric
 
             TopViewNearRealY = 0.0;
             TopViewFarRealY = Length;
-            if (pixelsPerMeter <= 0)
-            {
-                double sourcePixelCount = (double)source.Width * source.Height;
-                pixelsPerMeter = Math.Max(1, (int)Math.Ceiling(
-                    Math.Sqrt(sourcePixelCount / (PavementWidth * Length))));
-            }
-
-            int width = Math.Max(1, (int)Math.Round(PavementWidth * pixelsPerMeter));
-            int height = Math.Max(1, (int)Math.Round(Length * pixelsPerMeter));
+            if (!TryGetRasterSize(source, Length, pixelsPerMeter, out int width, out int height)) return null;
             Bitmap result = new Bitmap(width, height, PixelFormat.Format32bppArgb);
             using Bitmap source32 = new Bitmap(source.Width, source.Height, PixelFormat.Format32bppArgb);
             using (Graphics graphics = Graphics.FromImage(source32))
@@ -1213,26 +1242,33 @@ namespace PaveMetric
             private Pos[] _right;
             private double[] _realY;
 
-            private List<Pos> _sourceLeft;
-            private List<Pos> _sourceRight;
-            private int _sourceLeftCount;
-            private int _sourceRightCount;
-            private double _sourceWidth;
-            private double _sourceLength;
+            private List<(double X, double Y)> _sourceLeft, _sourceRight;
 
             public int Count => _realY.Length;
 
-            public bool IsStale(List<Pos> leftPoints, List<Pos> rightPoints, double width, double length)
+            public bool MatchesEdges(List<Pos> left, List<Pos> right) =>
+                Matches(_sourceLeft, left) && Matches(_sourceRight, right);
+
+            private static bool Matches(List<(double X, double Y)> saved, List<Pos> points)
             {
-                return !ReferenceEquals(_sourceLeft, leftPoints)
-                    || !ReferenceEquals(_sourceRight, rightPoints)
-                    || _sourceLeftCount != leftPoints.Count
-                    || _sourceRightCount != rightPoints.Count
-                    || _sourceWidth != width
-                    || _sourceLength != length;
+                if (saved.Count != points.Count) return false;
+                for (int i = 0; i < saved.Count; i++)
+                {
+                    Pos point = points[i];
+                    if (point == null || saved[i].X != point.X || saved[i].Y != point.Y) return false;
+                }
+                return true;
             }
 
             public static CurvedGeometry Build(List<Pos> leftPoints, List<Pos> rightPoints, double width, double length, int modelVersion)
+            {
+                var geometry = BuildSections(leftPoints, rightPoints, width, length, modelVersion);
+                geometry._sourceLeft = leftPoints.ConvertAll(p => (p.X, p.Y));
+                geometry._sourceRight = rightPoints.ConvertAll(p => (p.X, p.Y));
+                return geometry;
+            }
+
+            private static CurvedGeometry BuildSections(List<Pos> leftPoints, List<Pos> rightPoints, double width, double length, int modelVersion)
             {
                 bool useMetric = modelVersion >= 1;
                 List<Pos> smoothLeft = GetSmoothEdgePoints(leftPoints);
@@ -1244,9 +1280,7 @@ namespace PaveMetric
                         return new CurvedGeometry { _plane = plane, _extendCoordinates = useMetric,
                             _left = new[] { plane.ToGround(smoothLeft[0]), plane.ToGround(smoothLeft[1]) },
                             _right = new[] { plane.ToGround(smoothRight[0]), plane.ToGround(smoothRight[1]) },
-                            _realY = new[] { 0.0, length }, _sourceLeft = leftPoints, _sourceRight = rightPoints,
-                            _sourceLeftCount = leftPoints.Count, _sourceRightCount = rightPoints.Count,
-                            _sourceWidth = width, _sourceLength = length };
+                            _realY = new[] { 0.0, length } };
                     Pos[] leftGround = RoadPlaneModel.Resample(smoothLeft.ConvertAll(plane.ToGround), SectionCount);
                     Pos[] rightGround = RoadPlaneModel.Resample(smoothRight.ConvertAll(plane.ToGround), SectionCount * 2 - 1);
                     Pos[] rightPaired = RoadPlaneModel.PairOffsets(leftGround, rightGround, modelVersion >= 2);
@@ -1260,9 +1294,7 @@ namespace PaveMetric
                         previousCenter = center;
                     }
                     for (int i = 1; i < SectionCount; i++) station[i] *= length / station[SectionCount - 1];
-                    return new CurvedGeometry { _plane = plane, _extendCoordinates = useMetric, _left = leftGround, _right = rightPaired, _realY = station,
-                        _sourceLeft = leftPoints, _sourceRight = rightPoints, _sourceLeftCount = leftPoints.Count,
-                        _sourceRightCount = rightPoints.Count, _sourceWidth = width, _sourceLength = length };
+                    return new CurvedGeometry { _plane = plane, _extendCoordinates = useMetric, _left = leftGround, _right = rightPaired, _realY = station };
                 }
                 SampledPolyline leftSmooth = new SampledPolyline(smoothLeft);
                 SampledPolyline rightSmooth = new SampledPolyline(smoothRight);
@@ -1295,13 +1327,7 @@ namespace PaveMetric
                     _extendCoordinates = useMetric,
                     _left = left,
                     _right = right,
-                    _realY = realY,
-                    _sourceLeft = leftPoints,
-                    _sourceRight = rightPoints,
-                    _sourceLeftCount = leftPoints.Count,
-                    _sourceRightCount = rightPoints.Count,
-                    _sourceWidth = width,
-                    _sourceLength = length
+                    _realY = realY
                 };
             }
 

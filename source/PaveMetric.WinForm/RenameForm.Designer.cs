@@ -1,4 +1,4 @@
-﻿
+
 namespace PaveMetric
 {
     partial class RenameForm
@@ -119,7 +119,6 @@ namespace PaveMetric
             this.textBoxDelta.Size = new System.Drawing.Size(80, 20);
             this.textBoxDelta.TabIndex = 3;
             this.textBoxDelta.Text = "10";
-            this.textBoxDelta.TextChanged += new System.EventHandler(this.textBoxDelta_TextChanged);
             // 
             // labelDelta
             // 
@@ -137,7 +136,6 @@ namespace PaveMetric
             this.textBoxStart.Size = new System.Drawing.Size(80, 20);
             this.textBoxStart.TabIndex = 1;
             this.textBoxStart.Text = "0";
-            this.textBoxStart.TextChanged += new System.EventHandler(this.textBoxStart_TextChanged);
             // 
             // labelStart
             // 

@@ -1,6 +1,8 @@
-﻿using System;
+using System;
 using System.Globalization;
 using System.IO;
+using System.Collections.Generic;
+using System.Linq;
 using System.Windows.Forms;
 
 namespace PaveMetric
@@ -9,14 +11,12 @@ namespace PaveMetric
     {
         private string _sourcePath;
         private string _targetPath;
-        private string _formatCode;
-        private double _startValue;
-        private double _deltaValue;
 
         public RenameForm()
         {
             InitializeComponent();
             Theme.Apply(this);
+            AppIcons.Set(buttonSourcePath, "Folder"); AppIcons.Set(buttonTargetPath, "Folder"); AppIcons.Set(buttonRename, "Rename");
         }
 
         private void buttonSourcePath_Click(object sender, EventArgs e)
@@ -47,50 +47,63 @@ namespace PaveMetric
             }
         }
 
-        private void RenamePhotos()
+        internal static int CopyPhotos(string source, string target, string format, double start, double step)
         {
-            if (string.IsNullOrEmpty(_sourcePath) || string.IsNullOrEmpty(_targetPath)) return;
-
-            _startValue = double.Parse(textBoxStart.Text);
-            _deltaValue = double.Parse(textBoxDelta.Text);
-            _formatCode = textBoxFormat.Text;
-
-            var files = Directory.GetFiles(_sourcePath);
-
-            for (var i = 0; i < files.Length; i++)
+            if (!Directory.Exists(source) || !Directory.Exists(target))
+                throw new ArgumentException("Válasszon forrás- és célmappát.");
+            if (!double.IsFinite(start) || !double.IsFinite(step) || step <= 0 || string.IsNullOrWhiteSpace(format))
+                throw new ArgumentException("Adjon meg érvényes kezdőszelvényt, pozitív lépésközt és fájlnévformátumot.");
+            var files = Directory.EnumerateFiles(source)
+                .Where(f => string.Equals(Path.GetExtension(f), ".jpg", StringComparison.OrdinalIgnoreCase)
+                    || string.Equals(Path.GetExtension(f), ".jpeg", StringComparison.OrdinalIgnoreCase))
+                .OrderBy(f => f, StringComparer.OrdinalIgnoreCase).ToArray();
+            if (files.Length == 0) throw new ArgumentException("A forrásmappában nincs JPEG-fotó.");
+            var plan = new List<(string Source, string Target)>();
+            var names = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            for (int i = 0; i < files.Length; i++)
             {
-                var section = _startValue + i * _deltaValue;
-                var extension = Path.GetExtension(files[i]);
-                var newFile = section.ToString(_formatCode, CultureInfo.InvariantCulture);
-                var newPath = Path.Combine(_targetPath, newFile + extension);
-
-                File.Copy(files[i], newPath, true);
+                double station = start + i * step;
+                string name = station.ToString(format, CultureInfo.InvariantCulture);
+                if (!double.IsFinite(station) || name.Length == 0 || name.IndexOfAny(Path.GetInvalidFileNameChars()) >= 0)
+                    throw new ArgumentException("A formátum érvénytelen fájlnevet eredményez.");
+                string destination = Path.Combine(target, name + ".jpg");
+                if (!names.Add(destination) || File.Exists(destination))
+                    throw new IOException("Ütköző célfájlnév: " + destination);
+                plan.Add((files[i], destination));
             }
-        }
-
-        private void textBoxStart_TextChanged(object sender, EventArgs e)
-        {
-            if (!double.TryParse(textBoxStart.Text, out _startValue))
+            int copied = 0;
+            foreach (var item in plan)
             {
-                MessageBox.Show("Bemeneti karakterlánc formátum nem helyes!", "Figyelmeztetés",
-                    MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                string temporary = Path.Combine(target, Guid.NewGuid().ToString("N") + ".tmp");
+                try
+                {
+                    File.Copy(item.Source, temporary);
+                    File.Move(temporary, item.Target);
+                    copied++;
+                }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                {
+                    throw new IOException($"Elkészült {copied} / {plan.Count} kép. {ex.Message}", ex);
+                }
+                finally { File.Delete(temporary); }
             }
-        }
-
-        private void textBoxDelta_TextChanged(object sender, EventArgs e)
-        {
-            if (!double.TryParse(textBoxDelta.Text, out _deltaValue))
-            {
-                MessageBox.Show("Bemeneti karakterlánc formátum nem helyes!", "Figyelmeztetés",
-                    MessageBoxButtons.OK, MessageBoxIcon.Warning);
-            }
+            return copied;
         }
 
         private void buttonRename_Click(object sender, EventArgs e)
         {
-            RenamePhotos();
-            MessageBox.Show("A képek átnevezése befejeződött!", "Folyamatállapot",
-                MessageBoxButtons.OK, MessageBoxIcon.Information);
+            try
+            {
+                if (!MainForm.TryParseDouble(textBoxStart.Text, out double start)
+                    || !MainForm.TryParseDouble(textBoxDelta.Text, out double step))
+                    throw new ArgumentException("A kezdőszelvény és a lépésköz szám legyen.");
+                int count = CopyPhotos(_sourcePath, _targetPath, textBoxFormat.Text, start, step);
+                MessageBox.Show(this, $"{count} fotó elkészült a célmappában.", "Fotók átnevezése");
+            }
+            catch (Exception ex) when (ex is ArgumentException or IOException or UnauthorizedAccessException or FormatException)
+            {
+                MessageBox.Show(this, ex.Message, "Fotók átnevezése", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            }
         }
     }
 }

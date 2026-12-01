@@ -118,6 +118,8 @@ namespace PaveMetric
                 BackColor = Theme.AccentSoft,
                 ForeColor = Theme.Accent,
             };
+            AppIcons.Set(_btnAdd, "Add");
+            _btnAdd.Width = 86;
             _btnAdd.FlatAppearance.BorderColor = Theme.Accent;
             _btnAdd.Click += BtnAdd_Click;
 
@@ -349,6 +351,7 @@ namespace PaveMetric
                     TabStop = false,
                     Cursor = Cursors.Hand,
                 };
+                colorBtn.AccessibleName = "Hibajelölés színe és vonalmintája";
                 colorBtn.FlatAppearance.BorderColor = Theme.Border;
                 colorBtn.FlatAppearance.BorderSize = 1;
                 colorBtn.Paint += (s, e) => ErrorOverlay.DrawSwatch(e.Graphics, colorBtn.ClientRectangle,
@@ -401,7 +404,7 @@ namespace PaveMetric
                 // delete button (right-anchored)
                 var deleteBtn = new Button
                 {
-                    Text = "×",
+                    Image = AppIcons.Get("Remove"), AccessibleName = "Hibatípus törlése",
                     Size = new Size(20, 20),
                     Location = new Point(Width - 24, 6),
                     FlatStyle = FlatStyle.Flat,

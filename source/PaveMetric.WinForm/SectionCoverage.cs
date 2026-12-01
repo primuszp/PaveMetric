@@ -25,7 +25,7 @@ namespace PaveMetric
                 var paths = new Paths64();
                 foreach (var error in group)
                 {
-                    var outline = error.ImageOutline?.Count >= 3
+                    var outline = error.HasImageOutline
                         ? pc.GetPhysicalImageOutline(error.ImageOutline)
                         : pc.GetPhysicalRoadOutline(Math.Max(0, error.Left + pc.PavementWidth / 2),
                             Math.Min(pc.PavementWidth, error.Right + pc.PavementWidth / 2),

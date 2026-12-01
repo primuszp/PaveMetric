@@ -40,6 +40,7 @@ internal static class BoundaryEditTests
             var photo = new PavementPhoto { Section = 1000, PerspectiveCorrection = old };
             var error = new SurfaceError { ErrorCode = 12, Left = -1.5, Right = .75, StartSection = 1002, EndSection = 1008 };
             photo.Errors.Add(error); project.Photos.Add(photo); project.MoveToFirstPhoto(); drawing.PavementPhoto = photo;
+            drawing.Lines.Clear();
             drawing.LeftEdgeCurvePoints.AddRange(old.LeftEdgePoints.Select(p => new Pos(p.X, p.Y)));
             drawing.RightEdgeCurvePoints.AddRange(old.RightEdgePoints.Select(p => new Pos(p.X, p.Y)));
             double farY = (old.LeftEdge.P1.Y + old.RightEdge.P1.Y) / 2, nearY = (old.LeftEdge.P0.Y + old.RightEdge.P0.Y) / 2;

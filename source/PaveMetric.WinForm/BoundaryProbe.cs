@@ -3,7 +3,7 @@ using System.Collections.Generic;
 
 namespace PaveMetric
 {
-    internal enum RoadBoundary { Near, Far, Left, Right }
+    public enum RoadBoundary { Near, Far, Left, Right }
 
     internal sealed class BoundaryProbe
     {
@@ -16,6 +16,9 @@ namespace PaveMetric
         public double Maximum { get; private set; }
         public int Count { get; private set; }
         public double Rms => Count == 0 ? 0 : Math.Sqrt(sumSquared / Count);
+        public int OutsideCount { get; private set; }
+        private double originalSquared;
+        public double OriginalRms => Count == 0 ? 0 : Math.Sqrt(originalSquared / Count);
         public RoadBoundary Side { get; }
         public static string NameOf(RoadBoundary side) => side switch
         {
@@ -32,7 +35,16 @@ namespace PaveMetric
             boundary = pc.GetImageBoundary(side);
         }
 
-        public void Measure(Pos sample)
+        public BoundaryProbe(PavementPhoto photo, RoadBoundary side) : this(photo.PerspectiveCorrection, side)
+        {
+            foreach (var point in photo.FitPoints)
+                if (point.Side == side && point.Pixel != null)
+                    Measure(point.Pixel, point.OriginalDistance);
+            // Outside points remain on the photograph if a new calibration shortens the section.
+            BeyondEndpoint = false;
+        }
+
+        public void Measure(Pos sample, double? baseline = null)
         {
             double best = double.PositiveInfinity;
             Pos closest = null;
@@ -58,7 +70,13 @@ namespace PaveMetric
             Sample = sample;
             Distance = Math.Sqrt(best);
             BeyondEndpoint = beyond;
-            if (beyond) return;
+            if (beyond)
+            {
+                if (baseline.HasValue) OutsideCount++;
+                return;
+            }
+            double original = baseline ?? Distance;
+            originalSquared += original * original;
             Maximum = Math.Max(Maximum, Distance);
             sumSquared += best;
             Count++;

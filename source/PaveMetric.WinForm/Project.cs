@@ -6,15 +6,18 @@ using System.Drawing.Imaging;
 using System.Linq;
 using System.Text;
 using System.IO;
+using System.Xml;
 using System.Xml.Serialization;
 
 namespace PaveMetric
 {
     [Serializable]
-    public class Project
+    public partial class Project
     {
         [XmlIgnore] public string ProjectPath { get; set; }
         [XmlIgnore] public string ProjectFileName { get; set; }
+        public string PhotoDirectory { get; set; }
+        public bool ShouldSerializePhotoDirectory() => !string.IsNullOrEmpty(PhotoDirectory);
 
         List<PavementPhoto> _photos = new List<PavementPhoto>();
 
@@ -118,7 +121,7 @@ namespace PaveMetric
 
         public void AddPhoto(string photoFileName)
         {
-            var newPhoto = new PavementPhoto();
+            var newPhoto = new PavementPhoto { Assessment = AssessmentState.NotStarted };
             _photos.Add(newPhoto);
             newPhoto.PhotoFileName = photoFileName;
 
@@ -152,7 +155,8 @@ namespace PaveMetric
             using var reader = File.OpenRead(fileName);
             var project = (Project)new XmlSerializer(typeof(Project)).Deserialize(reader);
             project.ProjectFileName = fileName;
-            project.ProjectPath = Path.GetDirectoryName(Path.GetFullPath(fileName));
+            string directory = Path.GetDirectoryName(Path.GetFullPath(fileName));
+            project.ProjectPath = Path.GetFullPath(project.PhotoDirectory ?? ".", directory);
             project.StartInSectionOrder();
             return project;
         }
@@ -181,20 +185,24 @@ namespace PaveMetric
             var loadedErrors = new List<LoadedError>();
 
             string line;
-
+            int row = 0;
             while ((line = reader.ReadLine()) != null)
             {
+                row++;
+                if (string.IsNullOrWhiteSpace(line)) continue;
                 var words = GetWords(line);
-                var newError = new LoadedError
-                {
-                    Section = Convert.ToInt32(words[0], invariant),
-                    ErrorCode = Convert.ToInt32(words[1], invariant),
-                    SideCode = Convert.ToInt32(words[2], invariant),
-                    Width = Convert.ToDouble(words[3], invariant),
-                    Length = Convert.ToDouble(words[4], invariant)
-                };
-                if (newError.ErrorCode == myErrorCode)
-                    loadedErrors.Add(newError);
+                var value = new LoadedError();
+                if (words.Count < 5
+                    || !int.TryParse(words[0], System.Globalization.NumberStyles.Integer, invariant, out value.Section)
+                    || !int.TryParse(words[1], System.Globalization.NumberStyles.Integer, invariant, out value.ErrorCode)
+                    || !int.TryParse(words[2], System.Globalization.NumberStyles.Integer, invariant, out value.SideCode)
+                    || !double.TryParse(words[3], System.Globalization.NumberStyles.Float, invariant, out value.Width)
+                    || !double.TryParse(words[4], System.Globalization.NumberStyles.Float, invariant, out value.Length)
+                    || !double.IsFinite(value.Width) || !double.IsFinite(value.Length)
+                    || (value.ErrorCode == myErrorCode && (value.SideCode < 0 || value.SideCode > 2)))
+                    throw new InvalidDataException($"Érvénytelen FRODO-adat a(z) {row}. sorban.");
+                if (value.ErrorCode == myErrorCode)
+                    loadedErrors.Add(value);
             }
 
             var errors = new List<LoadedError>[3];
@@ -213,7 +221,7 @@ namespace PaveMetric
                 {
                     var n = errors[side].Count - 1;
                     var lastError = errors[side][n];
-                    lastError.Length = myError.Section - lastError.Section;
+                    lastError.Length = (double)myError.Section - lastError.Section;
                     errorStarted[side] = false;
                 }
                 else
@@ -234,7 +242,7 @@ namespace PaveMetric
                 foreach (var myError in errors[side])
                 {
                     var startSection = myError.Section;
-                    var endSection = startSection + (int)myError.Length;
+                    var endSection = startSection + myError.Length;
 
                     foreach (var myPhoto in _photos)
                     {
@@ -259,7 +267,7 @@ namespace PaveMetric
                                 var left = 0.0;
                                 var right = 3.0;
 
-                                if (fileName.Contains("Left"))
+                                if (Path.GetFileName(fileName).Contains("Left", StringComparison.OrdinalIgnoreCase))
                                 {
                                     switch (side)
                                     {
@@ -298,6 +306,7 @@ namespace PaveMetric
 
                                 var newSurfaceError = new SurfaceError
                                 {
+                                    Anchor = DefectAnchor.Road,
                                     StartSection = myPhoto.Section + photoErrorStart,
                                     EndSection = myPhoto.Section + photoErrorEnd,
                                     Left = left,
@@ -315,6 +324,7 @@ namespace PaveMetric
                                 }
 
                                 myPhoto.Errors.Add(newSurfaceError);
+                                myPhoto.Assessment = AssessmentState.InProgress;
                             }
                         }
                     }
@@ -322,37 +332,8 @@ namespace PaveMetric
             }
         }
 
-        public static List<string> GetWords(string line)
-        {
-            var values = new List<string>();
-
-            line += "\t";
-            var word = "";
-            var lastCharWasSeparator = false;
-
-            for (var i = 0; i < line.Length; i++)
-            {
-                switch (line[i])
-                {
-                    case '\t':
-                    case ' ':
-                    case '=':
-                        if (!lastCharWasSeparator)
-                        {
-                            values.Add(word);
-                            word = "";
-                        }
-                        lastCharWasSeparator = true;
-                        break;
-                    default:
-                        lastCharWasSeparator = false;
-                        word += line[i];
-                        break;
-                }
-            }
-
-            return values;
-        }
+        public static List<string> GetWords(string line) =>
+            line.Split(new[] { '\t', ' ', '=' }, StringSplitOptions.RemoveEmptyEntries).ToList();
 
         /// <summary>Photos whose section length or pavement width is not set (area would be zero).</summary>
         public List<PavementPhoto> PhotosWithoutDimensions() =>
@@ -377,7 +358,7 @@ namespace PaveMetric
             return width * photo.PerspectiveCorrection.Length;
         }
 
-        private static void WriteReport(string fileName, Action<StreamWriter> write)
+        private static void WriteTextFileAtomically(string fileName, Action<StreamWriter> write)
         {
             string target = Path.GetFullPath(fileName);
             string temporary = Path.Combine(Path.GetDirectoryName(target), Path.GetRandomFileName());
@@ -392,7 +373,41 @@ namespace PaveMetric
             finally { File.Delete(temporary); }
         }
 
-        public void ExportErrors(string fileName) => WriteReport(fileName, WriteErrors);
+        internal byte[] ContentStamp()
+        {
+            using var hash = System.Security.Cryptography.SHA256.Create();
+            using (var stream = new System.Security.Cryptography.CryptoStream(Stream.Null, hash,
+                System.Security.Cryptography.CryptoStreamMode.Write))
+                new XmlSerializer(typeof(Project)).Serialize(stream, this);
+            return hash.Hash;
+        }
+
+        public void Save(string fileName)
+        {
+            string path = Path.GetFullPath(fileName);
+            string directory = Path.GetDirectoryName(path);
+            string source = Path.GetFullPath(ProjectPath ?? directory);
+            string previousDirectory = PhotoDirectory;
+            string relative = Path.GetRelativePath(directory, source);
+            PhotoDirectory = relative == "." ? null : relative;
+            try
+            {
+                WriteTextFileAtomically(path, writer =>
+                {
+                    using var xml = XmlWriter.Create(writer, new XmlWriterSettings { Indent = true });
+                    new XmlSerializer(typeof(Project)).Serialize(xml, this);
+                });
+            }
+            catch
+            {
+                PhotoDirectory = previousDirectory;
+                throw;
+            }
+            ProjectPath = source;
+            ProjectFileName = path;
+        }
+
+        public void ExportErrors(string fileName) => WriteTextFileAtomically(fileName, WriteErrors);
 
         private void WriteErrors(StreamWriter writer)
         {
@@ -414,7 +429,7 @@ namespace PaveMetric
             foreach (var myPhoto in _photos)
             {
                 writer.Write(myPhoto.Section.ToString("0.00") + '\t' + (myPhoto.Section + myPhoto.PerspectiveCorrection.Length).ToString("0.00"));
-                if (!myPhoto.PerspectiveCorrection.Normalized && myPhoto.Errors.Count == 0)
+                if (myPhoto.Draft != null || (myPhoto.Assessment != AssessmentState.Closed && myPhoto.Errors.Count == 0) || !HasDimensions(myPhoto))
                 {
                     writer.WriteLine(new string('\t', codes.Count));
                     index++;
@@ -423,13 +438,18 @@ namespace PaveMetric
                 var coverage = new SectionCoverage(myPhoto);
                 double pavementArea = CorrectedPavementArea(index);
                 foreach (var code in codes)
-                    writer.Write('\t' + (pavementArea * coverage.Fraction(code)).ToString("0.###"));
+                {
+                    double area = pavementArea * coverage.Fraction(code);
+                    writer.Write('\t');
+                    if (area > 0 || myPhoto.Assessment == AssessmentState.Closed)
+                        writer.Write(area.ToString("0.###"));
+                }
                 writer.WriteLine();
                 index++;
             }
         }
 
-        public void ExportTechnology(string fileName) => WriteReport(fileName, WriteTechnology);
+        public void ExportTechnology(string fileName) => WriteTextFileAtomically(fileName, WriteTechnology);
 
         private void WriteTechnology(StreamWriter writer)
         {
@@ -438,7 +458,7 @@ namespace PaveMetric
             {
                 writer.Write(_photos[i].Section.ToString("0.00") + '\t' + (_photos[i].Section +
                     _photos[i].PerspectiveCorrection.Length).ToString("0.00") + '\t');
-                if (!_photos[i].PerspectiveCorrection.Normalized && _photos[i].Errors.Count == 0)
+                if (_photos[i].Draft != null || _photos[i].Assessment != AssessmentState.Closed || !HasDimensions(_photos[i]))
                 {
                     writer.WriteLine("\t\t\t" + CorrectedPavementArea(i).ToString("0.00"));
                     continue;
@@ -499,9 +519,10 @@ namespace PaveMetric
         {
             foreach (var photo in Photos)
             {
+                if (!photo.PerspectiveCorrection.Normalized || photo.Draft != null) continue;
                 var visible = photo.Errors.Join(ErrorLayers.Where(layer => layer.IsVisible),
                     error => error.ErrorCode, layer => layer.ErrorCode, (error, layer) => (error, layer)).ToList();
-                if (visible.Count == 0) continue;
+                if (visible.Count == 0 && photo.Measurements.Count == 0) continue;
 
                 using var bmp = new Bitmap(Path.Combine(ProjectPath, photo.PhotoFileName + ".jpg"));
                 using (var graphics = Graphics.FromImage(bmp))
@@ -515,6 +536,8 @@ namespace PaveMetric
                         var points = Array.ConvertAll(outline, p => new Point((int)p.X, (int)p.Y));
                         ErrorOverlay.Draw(graphics, points, error.ErrorCode, layer.LayerColor, scale);
                     }
+                    foreach (var m in photo.Measurements)
+                        RoadMeasurement.Draw(graphics, m.Pixels.Select(p => new Point((int)p.X, (int)p.Y)).ToArray(), m.Stroke, scale);
                 }
                 var directory = Directory.CreateDirectory(Path.Combine(ProjectPath, "Errors"));
                 bmp.Save(Path.Combine(directory.FullName, photo.PhotoFileName + ".jpg"), ImageFormat.Jpeg);

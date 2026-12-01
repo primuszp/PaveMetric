@@ -34,9 +34,12 @@ ErrorReprojectionTests.Run();
 NormalizationHistoryTests.Run();
 DimensionChangeTests.Run();
 BoundaryEditTests.Run();
+CalibrationWorkflowTests.Run();
 ProjectErrorTypeTests.Run();
 RunSectionExportTest();
 RunCoverageTest();
+ReviewWorkflowTests.Run();
+TraceMeasurementTests.Run();
 if (pilisPhotoPath != null && pilisOutputPath != null)
     ExportPilisTopView(pilisPhotoPath, pilisOutputPath);
 
@@ -57,6 +60,7 @@ static void RunSectionExportTest()
         foreach (var p in project.Photos)
             p.PerspectiveCorrection = CreateCorrection(100, 400, 1100, 800);
         project.Photos[1].PerspectiveCorrection.Normalized = false;
+        project.Photos[2].Assessment = AssessmentState.Closed;
         project.Photos[0].Errors.Add(new SurfaceError { ErrorCode = 14, Left = 0, Right = .2, StartSection = 191, EndSection = 192 });
         project.Photos.Reverse();
         var path = Path.Combine(folder.FullName, "project.ppr");
@@ -83,7 +87,7 @@ static void RunCoverageTest()
     var project = new Project();
     var pc = CreateCorrection(100, 400, 1100, 800);
     pc.PavementWidth = 4;
-    var photo = new PavementPhoto { Section = 100, PerspectiveCorrection = pc };
+    var photo = new PavementPhoto { Assessment = AssessmentState.Closed, Section = 100, PerspectiveCorrection = pc };
     project.Photos.Add(photo);
     SurfaceError Patch(int code, double l, double r, double start, double end) =>
         new() { ErrorCode = code, Left = l, Right = r, StartSection = start, EndSection = end };

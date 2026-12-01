@@ -326,7 +326,7 @@ namespace PaveMetric
             this.button_Next.ImageTransparentColor = System.Drawing.Color.Magenta;
             this.button_Next.Name = "button_Next";
             this.button_Next.Size = new System.Drawing.Size(28, 30);
-            this.button_Next.Text = "toolStripButton1";
+            this.button_Next.Text = "Következő fotó";
             this.button_Next.ToolTipText = "Következő fotó";
             this.button_Next.Click += new System.EventHandler(this.button_Next_Click);
             // 
@@ -456,6 +456,11 @@ namespace PaveMetric
             this.splitContainer1.Panel1.Controls.Add(this.groupBox_SectionLength);
             this.splitContainer1.Panel1.Controls.Add(this.groupBox_PavementWidth);
             this.splitContainer1.Panel1.Controls.Add(this.groupBox_Net);
+            this.anchorCaption.SetBounds(7, 233, 165, 17);
+            this.anchorPicker.SetBounds(7, 251, 169, 23);
+            this.anchorPicker.Anchor = System.Windows.Forms.AnchorStyles.Left | System.Windows.Forms.AnchorStyles.Top | System.Windows.Forms.AnchorStyles.Right;
+            this.splitContainer1.Panel1.Controls.Add(this.anchorCaption);
+            this.splitContainer1.Panel1.Controls.Add(this.anchorPicker);
             this.splitContainer1.Panel1.Controls.Add(this.errorLayerGroup);
             // 
             // splitContainer1.Panel2
@@ -469,7 +474,7 @@ namespace PaveMetric
             // 
             this.button_Double.Anchor = ((System.Windows.Forms.AnchorStyles)(((System.Windows.Forms.AnchorStyles.Top | System.Windows.Forms.AnchorStyles.Left) 
             | System.Windows.Forms.AnchorStyles.Right)));
-            this.button_Double.Location = new System.Drawing.Point(93, 204);
+            this.button_Double.Location = new System.Drawing.Point(93, 102);
             this.button_Double.Name = "button_Double";
             this.button_Double.Size = new System.Drawing.Size(83, 23);
             this.button_Double.TabIndex = 8;
@@ -482,7 +487,7 @@ namespace PaveMetric
             // 
             this.button_Half.Anchor = ((System.Windows.Forms.AnchorStyles)(((System.Windows.Forms.AnchorStyles.Top | System.Windows.Forms.AnchorStyles.Left) 
             | System.Windows.Forms.AnchorStyles.Right)));
-            this.button_Half.Location = new System.Drawing.Point(7, 204);
+            this.button_Half.Location = new System.Drawing.Point(7, 102);
             this.button_Half.Name = "button_Half";
             this.button_Half.Size = new System.Drawing.Size(80, 23);
             this.button_Half.TabIndex = 7;
@@ -495,7 +500,7 @@ namespace PaveMetric
             // 
             this.button_ApplyToAll.Anchor = ((System.Windows.Forms.AnchorStyles)(((System.Windows.Forms.AnchorStyles.Top | System.Windows.Forms.AnchorStyles.Left) 
             | System.Windows.Forms.AnchorStyles.Right)));
-            this.button_ApplyToAll.Location = new System.Drawing.Point(7, 175);
+            this.button_ApplyToAll.Location = new System.Drawing.Point(7, 204);
             this.button_ApplyToAll.Name = "button_ApplyToAll";
             this.button_ApplyToAll.Size = new System.Drawing.Size(169, 23);
             this.button_ApplyToAll.TabIndex = 6;
@@ -552,22 +557,26 @@ namespace PaveMetric
             // 
             this.groupBox_Net.Anchor = ((System.Windows.Forms.AnchorStyles)(((System.Windows.Forms.AnchorStyles.Top | System.Windows.Forms.AnchorStyles.Left) 
             | System.Windows.Forms.AnchorStyles.Right)));
+            this.groupBox_Net.Controls.Add(new System.Windows.Forms.Label { Text = "Oszlop", AutoSize = true, Location = new System.Drawing.Point(5, 21) });
+            this.groupBox_Net.Controls.Add(new System.Windows.Forms.Label { Text = "Sor", AutoSize = true, Location = new System.Drawing.Point(5, 44) });
             this.groupBox_Net.Controls.Add(this.numericUpDown_Row);
             this.groupBox_Net.Controls.Add(this.numericUpDown_Col);
-            this.groupBox_Net.Location = new System.Drawing.Point(7, 102);
+            this.groupBox_Net.Location = new System.Drawing.Point(7, 131);
             this.groupBox_Net.Name = "groupBox_Net";
             this.groupBox_Net.Size = new System.Drawing.Size(169, 68);
             this.groupBox_Net.TabIndex = 3;
             this.groupBox_Net.TabStop = false;
-            this.groupBox_Net.Text = "Háló kiosztás";
+            this.groupBox_Net.Text = "Háló kiosztása";
             // 
             // numericUpDown_Row
             // 
             this.numericUpDown_Row.Anchor = ((System.Windows.Forms.AnchorStyles)(((System.Windows.Forms.AnchorStyles.Top | System.Windows.Forms.AnchorStyles.Left) 
             | System.Windows.Forms.AnchorStyles.Right)));
-            this.numericUpDown_Row.Location = new System.Drawing.Point(5, 42);
+            this.numericUpDown_Row.Location = new System.Drawing.Point(58, 42);
+            this.numericUpDown_Row.Minimum = 1;
+            this.numericUpDown_Row.AccessibleName = "Sorok száma";
             this.numericUpDown_Row.Name = "numericUpDown_Row";
-            this.numericUpDown_Row.Size = new System.Drawing.Size(158, 20);
+            this.numericUpDown_Row.Size = new System.Drawing.Size(105, 20);
             this.numericUpDown_Row.TabIndex = 1;
             this.numericUpDown_Row.Value = new decimal(new int[] {
             20,
@@ -580,9 +589,11 @@ namespace PaveMetric
             // 
             this.numericUpDown_Col.Anchor = ((System.Windows.Forms.AnchorStyles)(((System.Windows.Forms.AnchorStyles.Top | System.Windows.Forms.AnchorStyles.Left) 
             | System.Windows.Forms.AnchorStyles.Right)));
-            this.numericUpDown_Col.Location = new System.Drawing.Point(5, 19);
+            this.numericUpDown_Col.Location = new System.Drawing.Point(58, 19);
+            this.numericUpDown_Col.Minimum = 1;
+            this.numericUpDown_Col.AccessibleName = "Oszlopok száma";
             this.numericUpDown_Col.Name = "numericUpDown_Col";
-            this.numericUpDown_Col.Size = new System.Drawing.Size(158, 20);
+            this.numericUpDown_Col.Size = new System.Drawing.Size(105, 20);
             this.numericUpDown_Col.TabIndex = 0;
             this.numericUpDown_Col.Value = new decimal(new int[] {
             24,
@@ -598,10 +609,10 @@ namespace PaveMetric
             | System.Windows.Forms.AnchorStyles.Right)));
             this.errorLayerGroup.AutoScroll = true;
             this.errorLayerGroup.BorderStyle = System.Windows.Forms.BorderStyle.FixedSingle;
-            this.errorLayerGroup.Location = new System.Drawing.Point(4, 233);
+            this.errorLayerGroup.Location = new System.Drawing.Point(4, 306);
             this.errorLayerGroup.Name = "errorLayerGroup";
             this.errorLayerGroup.Padding = new System.Windows.Forms.Padding(3);
-            this.errorLayerGroup.Size = new System.Drawing.Size(172, 344);
+            this.errorLayerGroup.Size = new System.Drawing.Size(172, 271);
             this.errorLayerGroup.TabIndex = 0;
             // 
             // drawingArea
@@ -624,7 +635,7 @@ namespace PaveMetric
             this.toolStripButton1.ImageTransparentColor = System.Drawing.Color.Magenta;
             this.toolStripButton1.Name = "toolStripButton1";
             this.toolStripButton1.Size = new System.Drawing.Size(23, 30);
-            this.toolStripButton1.Text = "toolStripButton1";
+            this.toolStripButton1.Text = "Javítási technológia exportálása";
             this.toolStripButton1.Click += new System.EventHandler(this.toolStripButton1_Click);
             // 
             // MainForm

@@ -163,3 +163,43 @@ használja. Kanyarnál a területszámítás a kalibrált útszélek minden tör
 figyelembe veszi. A százalékos fedettség alapja az adott szelvény modellezett
 területe. A négyzetméteres export ezt az arányt a szomszédos szélességekből
 számolt, korrigált burkolatterületre alkalmazza.
+
+## Értékelési állapot és szűrőpróba
+
+Az állapot, a felülvizsgálati megjegyzés és az illesztési kontrollpontok a PPR-ben
+menthetők. A kontrollpont az eredeti fotó képpontjához és az ellenőrzött határhoz
+tartozik. A program a jelenlegi hálón újraszámítja a távolságot. Az eredeti és
+a jelenlegi négyzetes középeltérést ugyanazon, jelenleg a határ szakaszára eső
+pontokon hasonlítja össze. A korábbi fájlok értékelési állapota megerősítésre vár.
+
+A szűrőpróba a szelvényt útkoordinátákban mintavételezi, jellemzően 1 cm-es
+osztással. A repedéskereső négy irányban méri, hogy egy keskeny sáv mindkét
+szomszédjánál sötétebb-e. Az összefüggő részeket hosszúság, szélesség és
+nyúltság szerint szűri. A foltkereső két eltérő méretű helyi ablak átlagát
+hasonlítja össze, majd terület, nyúltság és kitöltés szerint válogat.
+A sötét és világos foltok külön jeleníthetők meg.
+
+A Panoráma út 103 kalibrált szelvényén a próba 1102 vonalas, 265 sötét és
+757 világos foltjelöltet adott. A 8+30 szelvény mind a négy mentett hosszirányú
+repedésével volt legalább tíz mintapixelnyi átfedés. A teljes állományban ez
+a 20 hosszirányú jelölésből 8-nál teljesült. A 3+20-as egyetlen kátyújelölésen
+belül 427 világos jelöltpixel és nulla sötét jelöltpixel volt. A kézi
+körvonalak eltérő pontosságúak. Az átfedés tájékoztató összehasonlítás,
+a mélység és a téves találatok értékeléséhez további ellenőrzés szükséges.
+
+A választott megközelítést a sötét vonalas képletek morfológiai kiemelésének
+és a kátyúgyanús foltok alakvizsgálatának klasszikus módszerei indokolták.
+[IAPR repedésdetektálási tanulmány](https://b2.cvl.iis.u-tokyo.ac.jp/mva/proceedings/CommemorativeDVD/1998/papers/1998154.pdf) ·
+[Koch és Brilakis kátyúdetektálási tanulmánya](https://www.sciencedirect.com/science/article/pii/S1474034611000036)
+
+## Szerkesztés és újranormalizálás ellenőrzése
+
+A szerkesztési teszt a négy határ mind a 24 kijelölési sorrendjét kipróbálja.
+A két útszél kattintási iránya egymástól függetlenül változik. A 96 esetben
+a rács sarkait az előre kiszámított metszéspontokkal hasonlítja össze.
+
+A Panoráma út ellenőrzött projektjében mind a 103 korábban normalizált
+szelvényt feloldottuk és újranormalizáltuk. A 210 hibakörvonal minden
+vizsgált pontja az eredeti fotókoordinátán maradt. Az 52 015 út–kép–út
+visszavetítésben a legnagyobb koordinátaeltérés 1,95 × 10⁻¹³ m volt.
+A helyszíni pontosság vizsgálatához külön bemért referenciapontok szükségesek.

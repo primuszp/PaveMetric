@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Drawing;
 using System.Windows.Forms;
 
@@ -20,6 +20,9 @@ namespace PaveMetric
                 layerName = value;
                 if (label_LayerName != null)
                     label_LayerName.Text = value;
+                button_Select.AccessibleName = value + " – rajzolás";
+                button_Delete.AccessibleName = value + " – törlési mód";
+                checkBox_Visible.AccessibleName = value + " – látható";
             }
         }
 
@@ -78,6 +81,8 @@ namespace PaveMetric
             parentGroup = ParentGroup;
             InitializeComponent();
             Theme.Apply(this);
+            AppIcons.Set(button_Select, "Mark"); AppIcons.Set(button_Delete, "Remove");
+            button_Color.AccessibleName = "Hibajelölés színe és vonalmintája";
             button_Color.FlatAppearance.BorderColor = Theme.Border;
             button_Color.Paint += (s, e) => ErrorOverlay.DrawSwatch(e.Graphics, button_Color.ClientRectangle,
                 errorCode, layerColor, DeviceDpi / 96f);

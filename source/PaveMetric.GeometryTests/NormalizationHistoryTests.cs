@@ -35,6 +35,7 @@ internal static class NormalizationHistoryTests
             var photo = new PavementPhoto { PhotoFileName = "10+00", Section = 1000, PerspectiveCorrection = old };
             var error = new SurfaceError { ErrorCode = 12, Left = -1.5, Right = .75, StartSection = 1002, EndSection = 1008 };
             photo.Errors.Add(error); project.Photos.Add(photo); project.MoveToFirstPhoto(); drawing.PavementPhoto = photo;
+            drawing.Lines.Clear();
             drawing.LeftEdgeCurvePoints.AddRange(old.LeftEdgePoints.Select(p => new Pos(p.X, p.Y)));
             drawing.RightEdgeCurvePoints.AddRange(old.RightEdgePoints.Select(p => new Pos(p.X, p.Y)));
             drawing.Lines.Add(new Line { P0 = old.LeftEdge.P1, P1 = old.RightEdge.P1 });
@@ -127,7 +128,7 @@ internal static class NormalizationHistoryTests
         void Drag(int x0, int y0, int x1, int y1)
         {
             drawing.Command = 10;
-            drawing.ActualError = new SurfaceError { ErrorCode = 18 };
+            drawing.ActualError = new SurfaceError { ErrorCode = 18, Anchor = DefectAnchor.Road };
             Invoke(drawing, "DrawingArea_MouseDown", drawing, new MouseEventArgs(MouseButtons.Left, 1, x0, y0, 0));
             Invoke(drawing, "DrawingArea_MouseUp", drawing, new MouseEventArgs(MouseButtons.Left, 1, x1, y1, 0));
         }
@@ -162,7 +163,7 @@ internal static class NormalizationHistoryTests
         drawing.Command = 0;
         drawing.SelectError(added);
         var label = (ToolStripStatusLabel)Field(main, "label_Coords");
-        Check((label.Text ?? "").Contains("téglalap"), "A grid-aligned selection must identify its origin.");
+        Check((label.Text ?? "").Contains("Szelvényhez kötve"), "A grid-aligned selection must identify its origin.");
         Pos[] corners = (Pos[])Invoke(drawing, "GetErrorViewPolygon", added)!;
         Check(corners.Length == 4 && corners[0].Y == corners[1].Y && corners[1].X == corners[2].X,
             "An ordinary rectangle must align directly with top-view axes.");
@@ -170,7 +171,7 @@ internal static class NormalizationHistoryTests
             .Select(pc.GetScreenPosition).ToList() };
         drawing.SelectError(preserved);
         var outline = (Pos[])Invoke(drawing, "GetErrorViewPolygon", preserved)!;
-        Check((label.Text ?? "").Contains("Megőrzött") && outline.Length == 3 && Math.Abs(outline[0].Y - outline[1].Y) > 1,
+        Check((label.Text ?? "").Contains("Fotóhoz kötve") && outline.Length == 3 && Math.Abs(outline[0].Y - outline[1].Y) > 1,
             "A preserved photo polygon must keep its slant and be identified as such.");
         drawing.Photo = null;
     }
@@ -206,6 +207,8 @@ internal static class NormalizationHistoryTests
                 "Measured distance must be in source pixels for each boundary.");
         }
         menu.DropDownItems[0].PerformClick();
+        Check(photo.FitPoints.Count == 4, "Each boundary keeps its own source pixel.");
+        menu.DropDownItems[5].PerformClick();
         drawing.ResetView();
         Click(70, 157);
         Click(70, 156);

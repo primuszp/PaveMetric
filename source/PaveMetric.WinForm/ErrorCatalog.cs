@@ -37,7 +37,8 @@ namespace PaveMetric
     /// </summary>
     public static class ErrorCatalog
     {
-        public static string FilePath => Path.Combine(
+        public static string FilePath => File.Exists(Path.Combine(AppContext.BaseDirectory, "ErrorCatalog.json"))
+            ? Path.Combine(AppContext.BaseDirectory, "ErrorCatalog.json") : Path.Combine(
             Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),
             "PaveMetric", "ErrorCatalog.json");
 

@@ -8,6 +8,7 @@ internal static class MetricRoadTests
     public static void Run()
     {
         CheckObliqueBoundaryStations();
+        CheckEditedEdgeCoordinates();
         foreach (double radius in new[] { 100.0, 40.0, 20.0, 10.0 })
             foreach (double direction in new[] { -1.0, 1.0 })
             {
@@ -18,6 +19,12 @@ internal static class MetricRoadTests
                 }
                 var correction = Create(Road, 13, 9);
                 Check(correction.UsesMetricRoadPlane, "Circular road must use the fitted metric plane.");
+                var curve = new RoadMeasurement { Pixels = Enumerable.Range(0, 17)
+                    .Select(i => Project(Road(.5, 1 + .5 * i))).ToList() };
+                double actual = curve.Length(new PavementPhoto { PerspectiveCorrection = correction }) ?? double.NaN;
+                double ideal = 8 * (1 + direction * 1.5 / radius);
+                Check(double.IsFinite(actual) && Math.Abs(actual - ideal) < .02 * ideal,
+                    $"Off-centre traced length on circular road: expected {ideal}, measured {actual}.");
                 double maxStation = 0;
                 foreach (double x in new[] { 0.0, 0.5, 2.0, 3.5, 4.0 })
                     for (int i = 1; i < 20; i++)
@@ -69,6 +76,28 @@ internal static class MetricRoadTests
             }
         RunSShape();
         RunLegacyAndInvalidChecks();
+    }
+
+    private static void CheckEditedEdgeCoordinates()
+    {
+        var pc = new PerspectiveCorrection();
+        pc.NormalizeCurved([new(0, 300), new(20, 170), new(35, 40)],
+            [new(210, 300), new(190, 170), new(170, 40)], 10, 4);
+        var station = new Pos(0, 5);
+        var before = pc.GetScreenPosition(station);
+        pc.LeftEdgePoints[1].X += 16;
+        pc.RightEdgePoints[1] = new Pos(202, 170);
+        var edited = pc.GetScreenPosition(station);
+        var fresh = new PerspectiveCorrection();
+        fresh.NormalizeCurved(pc.LeftEdgePoints, pc.RightEdgePoints, 10, 4);
+        var expected = fresh.GetScreenPosition(station);
+        Check(Math.Abs(before.X - edited.X) > 1, "Moving existing control points left the old road model active.");
+        Close(expected.X, edited.X, 1e-8, "Edited edge X");
+        Close(expected.Y, edited.Y, 1e-8, "Edited edge Y");
+        pc.LeftEdgePoints[1].Y = double.NaN;
+        Check(!pc.HasUsableCoordinates, "Invalid edge point reused a cached road model.");
+        pc.LeftEdgePoints[1].Y = 170;
+        Close(expected.X, pc.GetScreenPosition(station).X, 1e-8, "Restored valid edge");
     }
 
     private static void CheckObliqueBoundaryStations()
